@@ -204,14 +204,20 @@ def get_by_filter(req):
         qy = qy.order_by(SharedLayer.code.asc())
 
     result = qy.paginate(page=page, per_page=per_page, error_out=False)
+    with_layer = request.args.get('with_layer') in ('1', 'true')
     counts = usage_counts()
     items = []
     for record in result.items:
-        item = to_dict(record, with_layer=False)
+        item = to_dict(record, with_layer=with_layer)
         item['usage_count'] = counts.get(record.code, 0)
         items.append(item)
     return {'page': result.page, 'pages': result.pages, 'per_page': result.per_page, 'total': result.total,
             'items': items}
+
+
+def _title(layer, code):
+    title = layer.get('title')
+    return title if isinstance(title, str) and title.strip() else code
 
 
 def get_by_id(record_id):
@@ -234,7 +240,7 @@ def create(data):
     code = _code(data.get('code'))
     layer = _layer(data.get('layer_json'))
     _code_free(code)
-    record = SharedLayer(code=code, title=data.get('title') or layer.get('title'),
+    record = SharedLayer(code=code, title=_title(layer, code),
                          layer_json=json.dumps(layer, ensure_ascii=False),
                          id_user_create=user.id if user else None, created_at=utc_now())
     db.session.add(record)
@@ -264,8 +270,7 @@ def update(record_id, data):
             record.code = code
     if 'layer_json' in data:
         record.layer_json = json.dumps(_layer(data.get('layer_json')), ensure_ascii=False)
-    if 'title' in data:
-        record.title = data.get('title') or None
+    record.title = _title(_loads(record.layer_json) or {}, record.code)
 
     record.id_user_update = user.id if user else None
     record.updated_at = utc_now()
@@ -391,7 +396,7 @@ def _plan(records, min_viewers):
         else:
             base, title = _common_layer([m[2] for m in members])
             code = _new_code(base, title, taken)
-            entry = {'code': code, 'title': title if isinstance(title, str) and title else code,
+            entry = {'code': code, 'title': _title(base, code),
                      'layer_json': base, 'reused': False}
         entry['match'] = _match_dict(base)
         entry['viewers'] = sorted({vid for vid, _, _ in members})
