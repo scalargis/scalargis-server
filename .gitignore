@@ -10,6 +10,7 @@ yarn.lock
 /.idea
 /libs
 /venv*
+/.venv*
 /data
 scalargis/app/static/viewer/
 scalargis/app/static/backoffice/
