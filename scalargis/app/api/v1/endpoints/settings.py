@@ -32,7 +32,7 @@ class SettingsList(Resource):
     @ns.marshal_with(page_settings)
     def get(self, table=None):
         """Returns Settings"""
-        if (check_user(request, [constants.ROLE_ADMIN, constants.ROLE_MANAGER])):
+        if (check_user(request, [constants.ROLE_ADMIN])):
             return dao_settings.get(table or self.entity_name, request), 200, {'Access-Control-Allow-Origin': '*'}
         else:
             return None, 401, {'Access-Control-Allow-Origin': '*'}
@@ -42,7 +42,7 @@ class SettingsList(Resource):
     @ns.marshal_with(settings_api_model, code=201)
     def post(self, table=None):
         '''Create a new table record'''
-        if (check_user(request, [constants.ROLE_ADMIN, constants.ROLE_MANAGER])):
+        if (check_user(request, [constants.ROLE_ADMIN])):
             item = dao_settings.create(table or self.entity_name, request.json)
             return item, 201, {'Access-Control-Allow-Origin': '*',
                                'Access-Control-Allow-Methods': 'POST',
@@ -58,7 +58,7 @@ class SettingsList(Resource):
     @ns.response(204, 'Generic values deleted')
     def delete(self, table=None):
         '''Delete a record given its identifier'''
-        if (check_user(request, [constants.ROLE_ADMIN, constants.ROLE_MANAGER])):
+        if (check_user(request, [constants.ROLE_ADMIN])):
             data = request.args.get('filter')
             status = dao_settings.delete_list(table or self.entity_name, data)
             return None, status, {'Access-Control-Allow-Origin': '*',
@@ -94,7 +94,7 @@ class Settings(Resource):
     @ns.marshal_with(settings_api_model)
     def get(self, id, table=None):
         '''Fetch a given resource'''
-        if (check_user(request, [constants.ROLE_ADMIN, constants.ROLE_MANAGER])):
+        if (check_user(request, [constants.ROLE_ADMIN])):
             item = dao_settings.get_by_id(table or self.entity_name, id)
             return item, 201, {'Access-Control-Allow-Origin': '*',
                                'Access-Control-Allow-Methods': 'GET, POST PUT, DELETE',
@@ -110,7 +110,7 @@ class Settings(Resource):
     @ns.response(204, 'Record deleted')
     def delete(self, id, table=None):
         '''Delete a record given its identifier'''
-        if (check_user(request, [constants.ROLE_ADMIN, constants.ROLE_MANAGER])):
+        if (check_user(request, [constants.ROLE_ADMIN])):
             status = dao_settings.delete(table or self.entity_name, id)
             return None, status, {'Access-Control-Allow-Origin': '*',
                                   'Access-Control-Allow-Methods': 'GET, POST PUT, DELETE',
@@ -126,7 +126,7 @@ class Settings(Resource):
     @ns.marshal_with(settings_api_model)
     def put(self, id, table=None):
         '''Update a record given its identifier'''
-        if (check_user(request, [constants.ROLE_ADMIN, constants.ROLE_MANAGER])):
+        if (check_user(request, [constants.ROLE_ADMIN])):
             item = dao_settings.update(table or self.entity_name, id, request.json)
             return item, 200, {'Access-Control-Allow-Origin': '*',
                                'Access-Control-Allow-Methods': 'PUT',
@@ -145,7 +145,7 @@ class Settings(Resource):
 class SettingsHistory(Resource):
     def get(self, table, id, hid):
         '''Returns the saved states of a setting, or one state with its snapshot'''
-        if not check_user(request, [constants.ROLE_ADMIN, constants.ROLE_MANAGER]):
+        if not check_user(request, [constants.ROLE_ADMIN]):
             return None, 401
         model = dao_settings.settings_models.get(table.lower())
         record = model.query.filter(model.id == id).one_or_none() if model else None

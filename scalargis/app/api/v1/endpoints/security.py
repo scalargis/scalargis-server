@@ -342,7 +342,7 @@ class RolesList(Resource):
     @ns_security.marshal_with(role_api_model, code=201)
     def post(self):
         '''Create a new table record'''
-        if (check_user(request, [constants.ROLE_ADMIN, constants.ROLE_MANAGER])):
+        if (check_user(request, [constants.ROLE_ADMIN])):
             item = dao_security.create_role(request.json)
             return item, 201, {'Access-Control-Allow-Origin': '*',
                                'Access-Control-Allow-Methods': 'POST',
@@ -358,7 +358,7 @@ class RolesList(Resource):
     @ns_security.response(204, 'Generic values deleted')
     def delete(self):
         '''Delete a record given its identifier'''
-        if (check_user(request, [constants.ROLE_ADMIN, constants.ROLE_MANAGER])):
+        if (check_user(request, [constants.ROLE_ADMIN])):
             data = request.args.get('filter')
             status = dao_security.delete_role_list(data)
             return None, status, {'Access-Control-Allow-Origin': '*',
@@ -388,7 +388,7 @@ class Roles(Resource):
     @ns_security.marshal_with(role_api_model)
     def get(self, id):
         '''Fetch a given resource'''
-        if (check_user(request, [constants.ROLE_ADMIN, constants.ROLE_MANAGER])):
+        if (check_user(request, [constants.ROLE_ADMIN])):
             item = dao_security.get_role_by_id(id)
             return item, 201, {'Access-Control-Allow-Origin': '*',
                                'Access-Control-Allow-Methods': 'GET, POST PUT, DELETE',
@@ -404,7 +404,7 @@ class Roles(Resource):
     @ns_security.response(204, 'Record deleted')
     def delete(self, id):
         '''Delete a record given its identifier'''
-        if (check_user(request, [constants.ROLE_ADMIN, constants.ROLE_MANAGER])):
+        if (check_user(request, [constants.ROLE_ADMIN])):
             status = dao_security.delete_role(id)
             return None, status, {'Access-Control-Allow-Origin': '*',
                                   'Access-Control-Allow-Methods': 'GET, POST PUT, DELETE',
@@ -420,7 +420,7 @@ class Roles(Resource):
     @ns_security.marshal_with(role_api_model)
     def put(self, id):
         '''Update a record given its identifier'''
-        if (check_user(request, [constants.ROLE_ADMIN, constants.ROLE_MANAGER])):
+        if (check_user(request, [constants.ROLE_ADMIN])):
             item = dao_security.update_role(id, request.json)
             return item, 200, {'Access-Control-Allow-Origin': '*',
                                'Access-Control-Allow-Methods': 'PUT',
@@ -447,7 +447,7 @@ class GroupsList(Resource):
     @ns_security.marshal_with(page_groups)
     def get(self):
         """Returns Groups"""
-        if (check_user(request, [constants.ROLE_ADMIN, constants.ROLE_MANAGER])):
+        if (check_user(request, [constants.ROLE_ADMIN])):
             return dao_security.get_group(request), 200, {'Access-Control-Allow-Origin': '*'}
         else:
             return None, 401, {'Access-Control-Allow-Origin': '*'}
@@ -457,7 +457,7 @@ class GroupsList(Resource):
     @ns_security.marshal_with(group_api_model, code=201)
     def post(self):
         '''Create a new table record'''
-        if (check_user(request, [constants.ROLE_ADMIN, constants.ROLE_MANAGER])):
+        if (check_user(request, [constants.ROLE_ADMIN])):
             item = dao_security.create_group(request.json)
             return item, 201, {'Access-Control-Allow-Origin': '*',
                                'Access-Control-Allow-Methods': 'POST',
@@ -473,7 +473,7 @@ class GroupsList(Resource):
     @ns_security.response(204, 'Generic values deleted')
     def delete(self):
         '''Delete a record given its identifier'''
-        if (check_user(request, [constants.ROLE_ADMIN, constants.ROLE_MANAGER])):
+        if (check_user(request, [constants.ROLE_ADMIN])):
             data = request.args.get('filter')
             status = dao_security.delete_group_list(data)
             return None, status, {'Access-Control-Allow-Origin': '*',
@@ -503,7 +503,7 @@ class Groups(Resource):
     @ns_security.marshal_with(group_api_model)
     def get(self, id):
         '''Fetch a given resource'''
-        if (check_user(request, [constants.ROLE_ADMIN, constants.ROLE_MANAGER])):
+        if (check_user(request, [constants.ROLE_ADMIN])):
             item = dao_security.get_group_by_id(id)
             return item, 201, {'Access-Control-Allow-Origin': '*',
                                'Access-Control-Allow-Methods': 'GET, POST PUT, DELETE',
@@ -519,7 +519,7 @@ class Groups(Resource):
     @ns_security.response(204, 'Record deleted')
     def delete(self, id):
         '''Delete a record given its identifier'''
-        if (check_user(request, [constants.ROLE_ADMIN, constants.ROLE_MANAGER])):
+        if (check_user(request, [constants.ROLE_ADMIN])):
             status = dao_security.delete_group(id)
             return None, status, {'Access-Control-Allow-Origin': '*',
                                   'Access-Control-Allow-Methods': 'GET, POST PUT, DELETE',
@@ -535,7 +535,7 @@ class Groups(Resource):
     @ns_security.marshal_with(group_api_model)
     def put(self, id):
         '''Update a record given its identifier'''
-        if (check_user(request, [constants.ROLE_ADMIN, constants.ROLE_MANAGER])):
+        if (check_user(request, [constants.ROLE_ADMIN])):
             item = dao_security.update_group(id, request.json)
             return item, 200, {'Access-Control-Allow-Origin': '*',
                                'Access-Control-Allow-Methods': 'PUT',
@@ -572,7 +572,7 @@ class UsersList(Resource):
     @ns_security.marshal_with(user_api_model, code=201)
     def post(self):
         '''Create a new table record'''
-        if (check_user(request, [constants.ROLE_ADMIN, constants.ROLE_MANAGER])):
+        if (check_user(request, [constants.ROLE_ADMIN])):
             try:
                 item = dao_security.create_user(request.json)
             except dao_security.AuthKeyTaken:
@@ -592,7 +592,7 @@ class UsersList(Resource):
     @ns_security.response(204, 'Generic values deleted')
     def delete(self):
         '''Delete a record given its identifier'''
-        if (check_user(request, [constants.ROLE_ADMIN, constants.ROLE_MANAGER])):
+        if (check_user(request, [constants.ROLE_ADMIN])):
             data = request.args.get('filter')
             status = dao_security.delete_user_list(data)
             return None, status, {'Access-Control-Allow-Origin': '*',
@@ -623,7 +623,7 @@ class Users(Resource):
     @ns_security.marshal_with(user_detail_api_model)
     def get(self, id):
         '''Fetch a given resource'''
-        if (check_user(request, [constants.ROLE_ADMIN, constants.ROLE_MANAGER])):
+        if (check_user(request, [constants.ROLE_ADMIN])):
             item = dao_security.get_user_by_id(id)
             return item, 201, {'Access-Control-Allow-Origin': '*',
                                'Access-Control-Allow-Methods': 'GET, POST PUT, DELETE',
@@ -639,7 +639,7 @@ class Users(Resource):
     @ns_security.response(204, 'Record deleted')
     def delete(self, id):
         '''Delete a record given its identifier'''
-        if (check_user(request, [constants.ROLE_ADMIN, constants.ROLE_MANAGER])):
+        if (check_user(request, [constants.ROLE_ADMIN])):
             status = dao_security.delete_user(id)
             return None, status, {'Access-Control-Allow-Origin': '*',
                                   'Access-Control-Allow-Methods': 'GET, POST PUT, DELETE',
@@ -655,7 +655,7 @@ class Users(Resource):
     @ns_security.marshal_with(user_api_model)
     def put(self, id):
         '''Update a record given its identifier'''
-        if (check_user(request, [constants.ROLE_ADMIN, constants.ROLE_MANAGER])):
+        if (check_user(request, [constants.ROLE_ADMIN])):
             try:
                 item = dao_security.update_user(id, request.json)
             except dao_security.AuthKeyTaken:

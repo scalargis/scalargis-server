@@ -41,9 +41,9 @@ backoffice_cfg = {
             ]
         },
         {
-            "label": "Definições", "icon": "fas fa-sliders-h", "roles": ["Admin"],
+            "label": "Definições", "icon": "fas fa-sliders-h", "roles": ["Admin", "Manager"],
             "items": [
-                { "label": "Parâmetros", "icon": "fas fa-cog", "to": "/settings/parameters/list" },
+                { "label": "Parâmetros", "icon": "fas fa-cog", "to": "/settings/parameters/list", "roles": ["Admin"] },
                 { "label": "Sistemas de Coordenadas", "icon": "fas fa-globe", "to": "/settings/coordinate_systems/list" }
             ]
         },

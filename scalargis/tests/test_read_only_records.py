@@ -42,7 +42,8 @@ def client(tmp_path):
         event.listen(db.engine, 'connect', geometry_functions)
         db.engine.dispose()
         create_tables()
-        db.session.add(Role(id=1, name=ROLE_ADMIN, read_only=True))
+        admin = Role(id=1, name=ROLE_ADMIN, read_only=True)
+        db.session.add(admin)
         manager = Role(id=2, name=ROLE_MANAGER, read_only=True)
         db.session.add_all([manager, Role(id=3, name=ROLE_ANONYMOUS, read_only=True),
                             Role(id=4, name=ROLE_AUTHENTICATED, read_only=True), Role(id=5, name='Editor')])
@@ -54,7 +55,7 @@ def client(tmp_path):
                             ViewerContent(id=2, name='off', content='{"a": 2}', active=False)])
         user = datastore.create_user(username='gestor', email='gestor@example.org', password='x-gestor',
                                      active=True, fs_uniquifier=uuid.uuid4().hex)
-        user.roles.append(manager)
+        user.roles.append(admin)
         db.session.commit()
         yield flask_app.test_client()
         db.session.remove()
