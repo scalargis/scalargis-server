@@ -105,7 +105,7 @@ def get_app_default_viewer():
     if not has_permission:
         return {}, status
 
-    viewer_cfg = build_viewer_config(record, user_roles)
+    viewer_cfg = build_viewer_config(record, user_roles, user)
 
     auditoria.log_viewer_async(current_app._get_current_object(), record.id, None,
                                auditoria.EnumAuditOperation.VisualizarMapa, None, None, user.id if user else None)
