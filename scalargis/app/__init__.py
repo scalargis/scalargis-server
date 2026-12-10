@@ -2,7 +2,7 @@ import os
 import json
 import logging.config
 
-from flask import Flask
+from flask import Flask, abort, request
 from flask_mail import Mail
 
 __version__ = '0.1.0'
@@ -76,10 +76,29 @@ def configure_app(flask_app):
         flask_app.config.from_pyfile('config_backoffice.py', silent=True)
 
 
+def require_secret_key(flask_app):
+    """Stops the start when SECRET_KEY or SECURITY_PASSWORD_SALT is missing or empty."""
+    for key in ('SECRET_KEY', 'SECURITY_PASSWORD_SALT'):
+        if not flask_app.config.get(key):
+            raise RuntimeError('{0} is not set. Set it in the installation config file.'.format(key))
+
+
+@app.before_request
+def hide_api_docs():
+    """Answers 404 for the Swagger UI, the specs, and the swaggerui files unless SCALARGIS_API_DOCS is true."""
+    if app.config.get('SCALARGIS_API_DOCS'):
+        return None
+    endpoint = request.endpoint or ''
+    if endpoint == 'restx_doc.static' or endpoint.rsplit('.', 1)[-1] in ('doc', 'specs'):
+        abort(404)
+
+
 def setup_security(flask_app):
     """Setup Flask-Security and LDAP3 Login Manager
 
     """
+    require_secret_key(flask_app)
+
     from app import database
     from flask_security import Security, SQLAlchemyUserDatastore
 

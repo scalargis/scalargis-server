@@ -43,7 +43,8 @@ def flask_app():
     flask_app.config.from_object('instance.default')
     flask_app.config.update(SQLALCHEMY_DATABASE_URI='sqlite:///:memory:', SQLALCHEMY_TRACK_MODIFICATIONS=False,
                             SQLALCHEMY_ENGINE_OPTIONS={},
-                            SECURITY_PASSWORD_HASH='pbkdf2_sha512', TESTING=True)
+                            SECURITY_PASSWORD_HASH='pbkdf2_sha512', TESTING=True,
+                            SECRET_KEY='test', SECURITY_PASSWORD_SALT='test')
     flask_app.config['SECURITY_USER_IDENTITY_ATTRIBUTES'] = app_security.identity_attributes(
         flask_app.config.get('SECURITY_USER_IDENTITY_ATTRIBUTES'))
     db.init_app(flask_app)

@@ -5,11 +5,8 @@ from datetime import timedelta
 DEBUG = False
 
 # -- SECURITY Settings --
-SECRET_KEY = u'Gh\x00)\xad\x7fQx\xedvx\xfetS-\x9a\xd7\x17$\x08_5\x17F'
-
 SECURITY_USER_IDENTITY_ATTRIBUTES = ('username', 'email')
 SECURITY_PASSWORD_HASH = 'bcrypt'
-SECURITY_PASSWORD_SALT = SECRET_KEY
 SECURITY_TRACKABLE = True
 SECURITY_CONFIRM_EMAIL_WITHIN = timedelta(hours=24)
 SECURITY_RESET_PASSWORD_WITHIN = timedelta(hours=2)
@@ -37,6 +34,8 @@ SCALARGIS_LDAP_AUTHENTICATION = False
 SCALARGIS_LDAP_ROLE = 'LDAP'
 
 SCALARGIS_API_TOKEN_MAX_AGE_DAYS = 150
+
+SCALARGIS_API_DOCS = False
 
 # -- Password complexity policy --
 # Enforced whenever a password is set (register, reset, admin user create/update).
