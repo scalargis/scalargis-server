@@ -1,5 +1,6 @@
 import logging
 import os
+import re
 import json
 from pathlib import Path
 from collections import OrderedDict
@@ -222,6 +223,32 @@ def get_intersect_results(config_code, geom_wkt, geom_srid, buffer, buffer_srid,
     return record_filtered
 
 
+def _unique_name(name, taken, limit=None):
+    """Returns a name that is not in taken, cut in the middle to the limit."""
+    used = {t.lower() for t in taken}
+    number = 1
+    while True:
+        suffix = '' if number == 1 else '_{0}'.format(number)
+        base = name
+        room = limit - len(suffix) if limit else None
+        if room and len(base) > room:
+            tail = room // 2
+            base = base[:room - tail - 1] + '…' + base[-tail:]
+        candidate = base + suffix
+        if candidate.lower() not in used:
+            return candidate
+        number += 1
+
+
+def _xls_sheets(data):
+    """Returns the sheets with names that Excel accepts."""
+    sheets = OrderedDict()
+    for name, rows in data.items():
+        clean = re.sub(r"[\[\]:\\/?*\x00]", '', name).strip("'") or 'Folha'
+        sheets[_unique_name(clean, sheets, 31)] = rows
+    return sheets
+
+
 def export_intersect_results(record, out_format, geom_wkt=None, geom_srid=4326, out_srid=4326):
 
     normalized_record = converter_field(record, "title")
@@ -286,7 +313,7 @@ def export_intersect_results(record, out_format, geom_wkt=None, geom_srid=4326, 
             rl.append(joiner.join(str(elem) for elem in summary))
             data['Resultados'].append(rl)
 
-        data[group] = records
+        data[_unique_name(group, data)] = records
 
     made_files = []
     try:
@@ -323,7 +350,7 @@ def _write_and_send_export(record, out_format, data, made_files, out_srid):
 
     # Send XLS file
     if out_format == 'xls':
-        save_xls(filename, data)
+        save_xls(filename, _xls_sheets(data))
         return _send_and_remove(filename, base_name + ".xls", made_files)
     # Send PDF file
     if out_format == 'pdf':
