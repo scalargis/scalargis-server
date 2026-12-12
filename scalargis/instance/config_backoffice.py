@@ -47,7 +47,7 @@ backoffice_cfg = {
                 { "label": "Sistemas de Coordenadas", "icon": "fas fa-globe", "to": "/settings/coordinate_systems/list" }
             ]
         },
-        { "label": "Documentação", "icon": "pi pi-fw pi-question", "link": "/bakoffice_help/",
+        { "label": "Documentação", "icon": "pi pi-fw pi-question", "link": "/backoffice_help/",
           "target": "_blank"}
     ],
     "components": [
