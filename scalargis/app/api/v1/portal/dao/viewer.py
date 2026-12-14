@@ -45,6 +45,7 @@ viewer_fields = [
     'custom_style',
     'send_email_notifications_admin',
     'email_notifications_admin',
+    'email_notifications_admin_roles',
     'template',
     'is_active'
 ]

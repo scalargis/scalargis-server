@@ -50,7 +50,7 @@ def initialize_app(flask_app):
     print_jobs.register()
 
     from app.database.schema import create_schema, create_runner_tables, ensure_fs_uniquifier, ensure_print_outputs, \
-        ensure_unique_rows, ensure_record_history, ensure_shared_layers
+        ensure_unique_rows, ensure_record_history, ensure_shared_layers, ensure_viewer_mail_roles
 
     # -- Create database schema
     with app.app_context():
@@ -62,6 +62,7 @@ def initialize_app(flask_app):
             create_runner_tables()
             ensure_fs_uniquifier()
             ensure_print_outputs()
+            ensure_viewer_mail_roles()
             ensure_unique_rows()
             ensure_record_history()
             ensure_shared_layers()

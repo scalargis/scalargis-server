@@ -18,7 +18,7 @@ VIEWER_FIELDS = (
     'config_version', 'is_active', 'is_shared', 'allow_user_session', 'allow_sharing', 'default_component',
     'show_help', 'show_credits', 'show_contact', 'on_homepage', 'img_homepage', 'img_logo', 'img_logo_alt',
     'img_icon', 'send_email_notifications_admin', 'email_notifications_admin', 'owner_id', 'custom_script',
-    'custom_style', 'notifications_manager_roles',
+    'custom_style', 'notifications_manager_roles', 'email_notifications_admin_roles',
 )
 VIEWER_JSON_FIELDS = ('config_json', 'styles', 'scripts', 'manifest_json')
 
@@ -61,8 +61,8 @@ def _geometry(record):
 def _viewer(record):
     data = _fields(record, VIEWER_FIELDS)
     data['keywords'] = list(data['keywords']) if data.get('keywords') is not None else None
-    data['notifications_manager_roles'] = list(data['notifications_manager_roles']) \
-        if data.get('notifications_manager_roles') is not None else None
+    for name in ('notifications_manager_roles', 'email_notifications_admin_roles'):
+        data[name] = list(data[name]) if data.get(name) is not None else None
     for name in VIEWER_JSON_FIELDS:
         data[name] = _json(getattr(record, name))
     data['roles'] = sorted(role.id for role in record.roles)

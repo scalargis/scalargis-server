@@ -96,6 +96,7 @@ class Viewer(db.Model, PortalTable, PortalTableMixin):
     )
 
     notifications_manager_roles = db.Column(ARRAY(db.Text()))
+    email_notifications_admin_roles = db.Column(ARRAY(db.Text()))
 
 
 class PrintGroup(db.Model, PortalTable, PortalTableMixin):

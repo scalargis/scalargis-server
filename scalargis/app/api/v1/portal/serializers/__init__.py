@@ -172,7 +172,8 @@ viewer_api_model = api.model('Viewer Model', {
     'styles': ConfigJson(readOnly=False, description='Style files'),
     'scripts': ConfigJson(readOnly=False, description='Script files'),
     'manifest_json': ConfigJson(required=False, description='Manifest'),
-    'notifications_manager_roles': fields.List(fields.String(required=False, description='Notifications manager roles'))
+    'notifications_manager_roles': fields.List(fields.String(required=False, description='Notifications manager roles')),
+    'email_notifications_admin_roles': fields.List(fields.String(required=False, description='Roles whose users get the contact admin mail'))
 })
 viewer_api_model['roles'] = fields.List(fields.Nested(viewer_role_api_model))
 

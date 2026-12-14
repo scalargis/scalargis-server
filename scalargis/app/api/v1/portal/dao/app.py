@@ -26,6 +26,7 @@ from instance import settings
 from ..serializers import generic_api_model, viewer_api_model
 from ..serializers.print import print_api_model, print_group_api_model
 from app.models.portal import *
+from app.models.security import Role
 from ...endpoints import get_user
 from . import get_record_by_id
 from .shared_layer import merge_shared_layers, unmerge_shared_layers
@@ -1129,11 +1130,46 @@ def check_backoffice_permissions(user):
     return has_permission, status, backoffice_roles, user_roles
 
 
+def _mail_list(value):
+    if not value:
+        return []
+    if isinstance(value, str):
+        value = value.split(',')
+    return [m.strip() for m in value if m and m.strip()]
+
+
+def get_contact_admin_recipients(viewer):
+    """Contacto admin mail: the send switch, the typed and role user mails deduped, and the viewer roles."""
+    config = current_app.config
+    send = bool(config.get('SCALARGIS_SEND_EMAIL_NOTIFICATIONS_ADMIN'))
+    typed = _mail_list(config.get('SCALARGIS_EMAIL_NOTIFICATIONS_ADMIN'))
+    roles = []
+    if viewer is not None:
+        if send and viewer.send_email_notifications_admin is not None:
+            send = bool(viewer.send_email_notifications_admin)
+        if viewer.email_notifications_admin is not None:
+            typed = _mail_list(viewer.email_notifications_admin)
+        roles = [r for r in (viewer.email_notifications_admin_roles or []) if r]
+
+    users = []
+    if roles:
+        for role in db.session.query(Role).filter(Role.name.in_(roles)).all():
+            users.extend(role.users)
+            for group in role.groups:
+                users.extend(group.users)
+
+    emails = []
+    seen = set()
+    for mail in typed + [u.email.strip() for u in users if u.active and u.email and u.email.strip()]:
+        if mail.lower() not in seen:
+            seen.add(mail.lower())
+            emails.append(mail)
+
+    return {'send': send, 'emails': emails, 'roles': roles}
+
+
 def send_email_notification(viewer_id, notification_id, notification_uuid, author_name, author_email,
                             message_text, message_date, attachments = None):
-    send_email_notifications_admin = False
-    email_notifications_admin = None
-
     # TODO: use more elegant import
     from app.main import app as main_app
 
@@ -1152,20 +1188,10 @@ def send_email_notification(viewer_id, notification_id, notification_uuid, autho
     if 'SCALARGIS_SEND_EMAIL_NOTIFICATIONS_USER' in current_app.config.keys() and current_app.config['SCALARGIS_SEND_EMAIL_NOTIFICATIONS_USER']:
         send_mail(main_app, [author_email], 'Confirmação de Envio de Pedido/Participação', message_html)
 
-    if 'SCALARGIS_SEND_EMAIL_NOTIFICATIONS_ADMIN' in current_app.config.keys() and current_app.config['SCALARGIS_SEND_EMAIL_NOTIFICATIONS_ADMIN']:
-        send_email_notifications_admin = True
+    viewer = db.session.query(Viewer).filter(Viewer.id == viewer_id).first() if viewer_id else None
+    recipients = get_contact_admin_recipients(viewer)
 
-    if 'SCALARGIS_EMAIL_NOTIFICATIONS_ADMIN' in current_app.config.keys() and current_app.config['SCALARGIS_EMAIL_NOTIFICATIONS_ADMIN']:
-        email_notifications_admin = current_app.config['SCALARGIS_EMAIL_NOTIFICATIONS_ADMIN']
-
-    if send_email_notifications_admin and viewer_id:
-        viewer = db.session.query(Viewer).filter(Viewer.id == viewer_id).first()
-        if viewer and viewer.send_email_notifications_admin is not None:
-            send_email_notifications_admin = viewer.send_email_notifications_admin
-        if viewer and viewer.email_notifications_admin is not None:
-            email_notifications_admin = viewer.email_notifications_admin.split(',')
-
-    if send_email_notifications_admin and email_notifications_admin:
+    if recipients['send'] and recipients['emails']:
         message_html = render_template("/v1/map/notification/email_map_issue_admin.html",
                                        APP_HOST_URL=get_host_url(),
                                        APP_SCRIPT_ROOT=get_script_root(),
@@ -1173,6 +1199,6 @@ def send_email_notification(viewer_id, notification_id, notification_uuid, autho
                                        notification_id=notification_id, notification_uuid=notification_uuid,
                                        message_text=message_text, message_date=message_date,
                                        notification_url=notification_url)
-        send_mail(main_app, email_notifications_admin,
-                  '{} - {}'.format('Notificação de mensagem do formulário de contacto', viewer.title),
+        send_mail(main_app, recipients['emails'],
+                  '{} - {}'.format('Notificação de mensagem do formulário de contacto', viewer.title if viewer else ''),
                   message_html=message_html, message_text=None, attachments=attachments)

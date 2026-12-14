@@ -175,6 +175,28 @@ def ensure_print_outputs():
     return changed
 
 
+VIEWER_MAIL_ROLES_LOCK_KEY = 7286337512
+
+
+def ensure_viewer_mail_roles():
+    """Add the email_notifications_admin_roles column of viewers when it is missing."""
+    bind = db.session.get_bind()
+    engine = getattr(bind, 'engine', bind)
+    with engine.begin() as conn:
+        if conn.dialect.name != 'postgresql':
+            return False
+        conn.execute(text('SELECT pg_advisory_xact_lock(:k)'), {'k': VIEWER_MAIL_ROLES_LOCK_KEY})
+        column = conn.execute(text("SELECT 1 FROM information_schema.columns WHERE table_schema = :s "
+                                   "AND table_name = 'viewers' AND column_name = 'email_notifications_admin_roles'"),
+                              {'s': db_schema}).first()
+        if column is not None:
+            return False
+        conn.execute(text('ALTER TABLE {schema}.viewers ADD COLUMN IF NOT EXISTS email_notifications_admin_roles text[]'
+                          .format(schema=db_schema)))
+    logging.getLogger(__name__).info('viewers email_notifications_admin_roles column added in %s', db_schema)
+    return True
+
+
 UNIQUE_ROWS_LOCK_KEY = 7286337506
 
 UNIQUE_ROWS = (
