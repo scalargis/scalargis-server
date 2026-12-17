@@ -40,6 +40,7 @@ _wake_events = {}
 _runner = None
 _runner_lock = threading.Lock()
 _config = {}
+_current_job = threading.local()
 
 
 def _env_int(name, default):
@@ -51,6 +52,12 @@ def _env_int(name, default):
 def max_run_seconds():
     """RUNNER_JOB_MAX_RUN_SECONDS: the reaper fails a running job after this time."""
     return _env_int('RUNNER_JOB_MAX_RUN_SECONDS', 600)
+
+
+def job_seconds_left():
+    """Seconds until the run limit of the job of this thread, or the full limit when the thread runs no job."""
+    started = getattr(_current_job, 'started', None)
+    return max_run_seconds() - (time.monotonic() - started if started is not None else 0)
 
 
 def max_wait_seconds():
@@ -419,6 +426,7 @@ def run_job(job_id, owner=None, attempts=None):
     job_type = ctx.type
     fn = _job_types.get(job_type)
     result, status, error = None, STATUS_DONE, None
+    _current_job.started = time.monotonic()
     try:
         if fn is None:
             raise LookupError('no handler for job type {0}'.format(job_type))
@@ -427,6 +435,8 @@ def run_job(job_id, owner=None, attempts=None):
         db.session.rollback()
         logger.exception('runner: job %s (%s) failed', job_id, job_type)
         result, status, error = None, STATUS_FAILED, str(job_err)[:2000] or job_err.__class__.__name__
+    finally:
+        _current_job.started = None
     try:
         moved = _finish(job_id, owner, attempts, status, result, ctx.result_path, error)
     except Exception as save_err:

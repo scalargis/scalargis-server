@@ -14,15 +14,22 @@ from reportlab.lib.colors import Color
 from PyPDF2 import PdfWriter, PdfReader, PdfMerger
 
 import qrcode
+import requests
+import urllib3
 
 from shapely import wkt, geometry
 import pyproj
 from sqlalchemy import text
 from PIL import Image
+from collections import Counter, namedtuple
+from dataclasses import dataclass
 from io import BytesIO
+from queue import Empty, Queue
 import ast
 import os
 import re
+import threading
+import time
 from math import pi, cos, sin, floor, ceil
 
 import copy
@@ -36,8 +43,9 @@ from xml.sax.saxutils import escape, quoteattr
 from app.database import db
 from app import get_db_schema
 from app.models.portal import PrintElement
+from app.runner.runner import job_seconds_left
 from app.utils import geo, local_now
-from app.utils.http import replace_geoserver_url, http_session, strict_print_timeout
+from app.utils.http import replace_geoserver_url, http_session, print_timeout
 
 from instance.settings import APP_STATIC, APP_RESOURCES
 
@@ -48,6 +56,13 @@ db_schema = get_db_schema()
 ATTRIBUTION_SLOT = 'atribuicoes_val'
 ATTRIBUTION_LINK_SCHEMES = ('http://', 'https://', 'mailto:')
 DB_VAR_PATTERN = re.compile(r'%\[.*\]%')
+PAGE_SIZES = {"A4": A4, "A3": A3, "A2": A2, "A1": A1, "A0": A0}
+FETCH_LIMIT = 4
+HOST_FETCH_LIMIT = 2
+HOST_TIMEOUT_LIMIT = 2
+DEADLINE_MARGIN_SECONDS = 60
+
+MapFrame = namedtuple('MapFrame', 'scale srid mapcenter x y width height')
 
 
 def db_var_reference(txt):
@@ -149,35 +164,100 @@ class PrintServiceError(Exception):
         self.cause = cause
 
 
-def get_image(url, timeout=None):
-    response = http_session().get(url, timeout=timeout)
-    response.raise_for_status()
+@dataclass(eq=False)
+class ServiceImage:
+    """A map or a legend of a page: its URL, its place in mm, and the bytes or the error of its fetch."""
 
-    image_bytes = BytesIO(response.content)
+    url: str
+    title: str = None
+    box: tuple = ()
+    opacity: float = 1
+    legend: bool = False
+    attribution: str = None
+    logo: dict = None
+    strings: list = ()
+    content: bytes = None
+    error: Exception = None
 
-    output_img = ImageReader(image_bytes)
+    @property
+    def service(self):
+        """The URL with no query."""
+        return self.url.split('?')[0]
 
-    return output_img
+    @property
+    def host(self):
+        """The host and the port of the URL."""
+        return re.split('[/?]', self.url)[2].rpartition('@')[2]
 
-def get_image_with_opacity(url, opacity, timeout=None):
-    output_img = None
+    def decode(self):
+        """Returns the image for the canvas. Raises the error of the fetch or of the content."""
+        if self.error is not None:
+            raise self.error
+        source = BytesIO(self.content)
+        if self.opacity != 1:
+            source = Image.open(source).convert('RGBA')
+            source.putalpha(source.getchannel('A').point([int(alpha * self.opacity) for alpha in range(256)]))
+        reader = ImageReader(source)
+        reader.getRGBData()
+        return reader
 
-    response = http_session().get(url, verify=False, timeout=timeout)
-    imgb = Image.open(BytesIO(response.content))
 
-    if imgb is not None:
-        imgb = imgb.convert("RGBA")
-        datas = imgb.getdata()
-        newData = []
-        for item in datas:
-            alpha = int(item[3] * opacity)
-            newData.append((item[0], item[1], item[2], alpha))
+def print_deadline():
+    """The time.monotonic() value at which a print stops its fetches."""
+    return time.monotonic() + job_seconds_left() - DEADLINE_MARGIN_SECONDS
 
-        imgb.putdata(newData)
 
-        output_img = ImageReader(imgb)
+def _fetch_image(image, timeout, deadline, answers):
+    """Puts (image, bytes, error) of one fetch in the answers queue. Runs in a thread."""
+    content, error = bytearray(), None
+    try:
+        with http_session().get(image.url, timeout=timeout, verify=image.opacity == 1, stream=True) as response:
+            response.raise_for_status()
+            while chunk := response.raw.read1(65536, decode_content=True):
+                content += chunk
+                if time.monotonic() > deadline:
+                    raise requests.Timeout('the print reached its time limit')
+    except Exception as err:
+        error = err
+    answers.put((image, bytes(content), error))
 
-    return output_img
+
+def fetch_images(images, timeout, deadline, host_timeouts):
+    """Gives each image its bytes or its error. host_timeouts counts the timeouts of each host across calls."""
+    answers = Queue()
+    waiting = list(images)
+    running = []
+    while (waiting or running) and time.monotonic() < deadline:
+        for image in list(waiting):
+            if host_timeouts[image.host] >= HOST_TIMEOUT_LIMIT:
+                image.error = requests.Timeout('skipped, the host gave {0} timeouts'.format(HOST_TIMEOUT_LIMIT))
+                waiting.remove(image)
+            elif (len(running) < FETCH_LIMIT and host_timeouts[image.host]
+                  + sum(other.host == image.host for other in running) < HOST_FETCH_LIMIT):
+                waiting.remove(image)
+                running.append(image)
+                threading.Thread(target=_fetch_image, args=(image, timeout, deadline, answers),
+                                 name='print-fetch', daemon=True).start()
+        if not running:
+            break
+        try:
+            image, content, error = answers.get(timeout=max(deadline - time.monotonic(), 0))
+        except Empty:
+            break
+        running.remove(image)
+        image.content, image.error = content, error
+        if isinstance(error, (requests.Timeout, urllib3.exceptions.TimeoutError)):
+            host_timeouts[image.host] += 1
+    for image in waiting + running:
+        image.error = requests.Timeout('the print reached its time limit')
+
+
+def get_image(url):
+    """Returns the image of a URL, with the timeout and the deadline of a print."""
+    image = ServiceImage(url)
+    fetch_images([image], print_timeout(), print_deadline(), Counter())
+    return image.decode()
+
 
 class Pdf:
     """" Map pdf layout """
@@ -208,10 +288,12 @@ class Pdf:
         self.drawing_features = None
         self.drawings = None # Scalargis DrawTools features
         self.attribution_texts = []
+        self.missing_layers = []
+        self.deadline = print_deadline()
+        self.host_timeouts = Counter()
 
-        page_size_dict = {"A4": A4, "A3": A3, "A2": A2, "A1": A1, "A0": A0}
         try:
-            self.pagesize = page_size_dict[page_size]
+            self.pagesize = PAGE_SIZES[page_size]
         except KeyError as err:
             logger.error("Page size is not valid. Exiting...")
             raise err
@@ -268,7 +350,7 @@ class Pdf:
 
 
     def add_map(self, serv_type, url, layers, page_id=None, img_format='image/png', quality=2, transparent=True,
-                cql_filter=None, style=None, opacity=1, url_params=[], attribution=None):
+                cql_filter=None, style=None, opacity=1, url_params=[], attribution=None, title=None):
         # add map.
         # serv_type: wms or esri_rest supported
         # layers: listof  geoserver url
@@ -277,11 +359,10 @@ class Pdf:
         # page_id limit to one page. Page_id is an element in json config
         # quality: factor for wms, dpi for esri_rest
         self.maps.append([serv_type, url, layers, page_id, img_format, quality, transparent, cql_filter, style,
-                          opacity, url_params, attribution])
+                          opacity, url_params, attribution, title])
 
-    def keep_attribution(self, dmap):
+    def keep_attribution(self, attribution):
         """Keeps the text of a dynamic map that drew an image."""
-        attribution = dmap[11] if len(dmap) > 11 else None
         if isinstance(attribution, str) and attribution.strip():
             self.attribution_texts.append(attribution)
 
@@ -394,6 +475,7 @@ class Pdf:
         nb_confgis = len(self.configs)
         p_scale = scale
         p_mapcenter = mapcenter
+        ll_x = ll_y = width = height = None
         for i in range(nb_confgis):
             # for config in self.configs:
             config = self.configs[i]
@@ -549,272 +631,12 @@ class Pdf:
                     self.canvas.rect(ll_x * mm, ll_y * mm, width * mm, height * mm, stroke=0, fill=1)
                     self.canvas.restoreState()
 
-            # basemap layers
+            maps = self.collect_maps(config, MapFrame(scale, srid, mapcenter, ll_x, ll_y, width, height))
+            legends = self.collect_legends(config)
+            fetch_images(maps + legends, print_timeout(self.strict), self.deadline, self.host_timeouts)
 
-            if 'basemap_layers' in config:
-                for item in config["basemap_layers"]:
-                    serv_type = item["serv_type"]
-                    if serv_type == 'wms':
-                        url = item["url"]
-                        layers = item["layers"]
-                        img_format = item["format"]
-                        try:
-                            quality = item["quality"]
-                        except KeyError:
-                            quality = 2
-                        try:
-                            style = item["style"]
-                        except KeyError:
-                            style = None
-                        try:
-                            cql_filter = item["cql_filter"]
-                        except KeyError:
-                            cql_filter = None
-
-                        try:
-                            mindenomscale = item["mindenomscale"]
-                        except KeyError:
-                            mindenomscale = -1
-
-                        try:
-                            maxdenomscale = item["maxdenomscale"]
-                        except KeyError:
-                            maxdenomscale = 100000000000
-
-                        try:
-                            page_formats = item["page_formats"]
-                            authorized_format = False
-                            page_size_dict = {"A4": A4, "A3": A3, "A2": A2, "A1": A1, "A0": A0}
-                            for f in page_formats:
-                                psize = page_size_dict[f]
-                                if self.pagesize == psize:
-                                    authorized_format = True
-                        except KeyError:
-                            authorized_format = True # no restriction
-
-                        if scale >= mindenomscale and scale <= maxdenomscale and authorized_format:
-                            self.insert_map(serv_type, scale, srid, mapcenter[0], mapcenter[1], width, height, img_format,
-                                            ll_x, ll_y, url, layers, quality, style=style, cql_filter=cql_filter)
-                            try:
-                                logo = item["logo"]
-                                logo_path = logo["path"]
-                                # support absolute paths
-                                if os.path.exists(logo_path):
-                                    logo_path = logo_path
-                                else:
-                                    logo_path = os.path.join(APP_RESOURCES, logo_path)
-                                logo_x = logo["x"]
-                                logo_y = logo["y"]
-                                logo_width = logo["width"]
-                                self.canvas.saveState()
-                                self.insert_img(logo_path, logo_x, logo_y, logo_width)
-                                self.canvas.restoreState()
-                            except KeyError:
-                                logger.debug('No Logo defined for this layer... ')
-
-                    elif serv_type == 'esri_rest':
-                        url = item["url"]
-                        layers = item["layers"]
-                        img_format = item["format"]
-                        quality = item["dpi"]
-                        transparent = item["transparent"]
-                        opacity = item["opacity"]
-                        self.insert_map(serv_type, scale, srid, mapcenter[0], mapcenter[1], width, height, img_format,
-                                        ll_x, ll_y, url, layers, quality, transparent, None, None, opacity)
-
-
-            # dynamic map
-            for dmap in self.maps:
-                insert_on_subpage = False
-                try:  # check if sub_id
-                    if dmap[3] == config["page_sub_id"]:
-                        insert_on_subpage = True
-                except KeyError:
-                    logger.debug('["page_sub_id"] Does not exist in config... ')
-
-                if (dmap[3] is None) or (dmap[3] == config["page_id"]) or insert_on_subpage:
-                    if dmap[0] == 'wms':
-                        try:
-                            style = dmap[8]
-                        except KeyError:
-                            style = None
-                        try:
-                            cql_filter = dmap[7]
-                        except KeyError:
-                            cql_filter = None
-                        try:
-                            opacity = dmap[9]
-                        except KeyError:
-                            opacity = 1
-
-                        mindenomscale = -1
-                        maxdenomscale = 100000000000
-                        authorized_format = True
-                        have_extra_conf = False
-                        try:
-                            dinamic_layers_definitions = config["dinamic_layers_definitions"]
-                            for item in dinamic_layers_definitions:
-
-                                if (dmap[1][:7] == 'http://'):
-                                    dmap_url = dmap[1][7:]
-                                elif (dmap[1][:8] == 'https://'):
-                                    dmap_url = dmap[1][8:]
-                                else:
-                                    dmap_url = dmap[1]
-
-                                if (item["url"][:7] == 'http://'):
-                                    dinamic_serv_url = item["url"][7:]
-                                elif (item["url"][:8] == 'https://'):
-                                    dinamic_serv_url = item["url"][8:]
-                                else:
-                                    dinamic_serv_url = item["url"]
-
-
-                                if dmap_url == dinamic_serv_url and item["layers"] == dmap[2]: # found extra def
-                                    have_extra_conf = True
-                                    try:
-                                        mindenomscale = item["mindenomscale"]
-                                    except KeyError:
-                                        mindenomscale = -1
-
-                                    try:
-                                        maxdenomscale = item["maxdenomscale"]
-                                    except KeyError:
-                                        maxdenomscale = 100000000000
-
-                                    try:
-                                        page_formats = item["page_formats"]
-                                        authorized_format = False
-                                        page_size_dict = {"A4": A4, "A3": A3, "A2": A2, "A1": A1, "A0": A0}
-                                        for f in page_formats:
-                                            psize = page_size_dict[f]
-                                            if self.pagesize == psize:
-                                                authorized_format = True
-                                    except KeyError:
-                                        authorized_format = True  # no restriction
-
-                                    break
-
-                        except KeyError:
-                            logger.debug('["No dinamic_layers_definitions... ')
-
-                        if scale >= mindenomscale and scale <= maxdenomscale and authorized_format:
-                            if self.insert_map('wms', scale, srid, mapcenter[0], mapcenter[1], width, height,
-                                               dmap[4], ll_x, ll_y, dmap[1], dmap[2], dmap[5], cql_filter=cql_filter,
-                                               style=style, opacity=opacity, url_params=dmap[10] if len(dmap) > 10 else []):
-                                self.keep_attribution(dmap)
-
-                            if have_extra_conf and "strings" in item:
-                                try:
-                                    layer_strings = item["strings"]
-                                    for layer_string in layer_strings:
-                                        self.add_string(layer_string["x"],layer_string["y"],layer_string["value"],layer_string["font"],
-                                                        layer_string["fontsize"],layer_string["fontcolor"],
-                                                        layer_string["page_id"] if "page_id" in layer_string else None)
-                                except Exception as err:
-                                    logger.warning('Insert layer string error')
-
-
-                            if have_extra_conf:
-                                try:
-                                    logo = item["logo"]
-                                    logo_path = logo["path"]
-                                    # support absolute paths
-                                    if os.path.exists(logo_path):
-                                        logo_path = logo_path
-                                    else:
-                                        logo_path = os.path.join(APP_RESOURCES, logo_path)
-                                    logo_x = logo["x"]
-                                    logo_y = logo["y"]
-                                    logo_width = logo["width"]
-                                    self.canvas.saveState()
-                                    self.insert_img(logo_path, logo_x, logo_y, logo_width)
-                                    self.canvas.restoreState()
-                                except KeyError:
-                                    logger.debug('No Logo defined for this layer... ')
-
-
-                    elif dmap[0] == 'esri_rest':
-                        if self.insert_map('esri_rest', scale, srid, mapcenter[0], mapcenter[1], width, height,
-                                           dmap[4], ll_x, ll_y, dmap[1], dmap[2], dmap[5], dmap[6], None, None, dmap[9]):
-                            self.keep_attribution(dmap)
-
-                    elif dmap[0] == 'ogcapi':
-                        if self.insert_map('ogcapi', scale, srid, mapcenter[0], mapcenter[1], width, height,
-                                           dmap[4], ll_x, ll_y, dmap[1], dmap[2], dmap[5], dmap[6], None, None, dmap[9]):
-                            self.keep_attribution(dmap)
-
-            # top layers
-            if 'top_layers' in config:
-                for item in config["top_layers"]:
-                    serv_type = item["serv_type"]
-                    if serv_type == 'wms':
-                        url = item["url"]
-                        layers = item["layers"]
-                        img_format = item["format"]
-                        try:
-                            quality = item["quality"]
-                        except KeyError:
-                            quality = 2
-                        try:
-                            style = item["style"]
-                        except KeyError:
-                            style = None
-                        try:
-                            cql_filter = item["cql_filter"]
-                        except KeyError:
-                            cql_filter = None
-
-                        try:
-                            mindenomscale = item["mindenomscale"]
-                        except KeyError:
-                            mindenomscale = -1
-
-                        try:
-                            maxdenomscale = item["maxdenomscale"]
-                        except KeyError:
-                            maxdenomscale = 100000000000
-
-                        try:
-                            page_formats = item["page_formats"]
-                            authorized_format = False
-                            page_size_dict = {"A4": A4, "A3": A3, "A2": A2, "A1": A1, "A0": A0}
-                            for f in page_formats:
-                                psize = page_size_dict[f]
-                                if self.pagesize == psize:
-                                    authorized_format = True
-                        except KeyError:
-                            authorized_format = True # no restriction
-
-                        if scale >= mindenomscale and scale <= maxdenomscale and authorized_format:
-                            self.insert_map(serv_type, scale, srid, mapcenter[0], mapcenter[1], width, height, img_format,
-                                            ll_x, ll_y, url, layers, quality, style=style, cql_filter=cql_filter)
-                            try:
-                                logo = item["logo"]
-                                logo_path = logo["path"]
-                                # support absolute paths
-                                if os.path.exists(logo_path):
-                                    logo_path = logo_path
-                                else:
-                                    logo_path = os.path.join(APP_RESOURCES, logo_path)
-                                logo_x = logo["x"]
-                                logo_y = logo["y"]
-                                logo_width = logo["width"]
-                                self.canvas.saveState()
-                                self.insert_img(logo_path, logo_x, logo_y, logo_width)
-                                self.canvas.restoreState()
-                            except KeyError:
-                                logger.debug('No Logo defined for this layer... ')
-
-                    elif serv_type == 'esri_rest':
-                        url = item["url"]
-                        img_format = item["format"]
-                        quality = item["dpi"]
-                        transparent = item["transparent"]
-                        self.insert_map(serv_type, scale, srid, mapcenter[0], mapcenter[1], width, height, img_format,
-                                        ll_x, ll_y, url, None, quality, transparent)
-
-
+            for image in maps:
+                self.draw_map(image)
 
             # draw wkt feature ------------------------- !
             if 'geom_style' in config:
@@ -871,38 +693,8 @@ class Pdf:
 
 
             # legends
-            if 'legends' in config:
-                if config["legends"]:
-                    for item in config["legends"]:
-                        l_serv_type = item["serv_type"]
-                        l_url = item["url"]
-                        l_layer = item["layer"]
-                        l_x = item["x"]
-                        l_y = item["y"]
-                        l_width = item["width"]
-                        if 'gs_vendor_options' in item:
-                            gs_vendor_options = item["gs_vendor_options"]
-                        else:
-                            gs_vendor_options =  ''
-
-                        if 'style' in item:
-                            style = item["style"]
-                        else:
-                            style = ''
-
-                        if l_serv_type == 'wms':
-                            self.insert_legend('wms', l_url, l_layer, l_x, l_y, l_width, gs_vendor_options=gs_vendor_options, style=style)
-                            pass
-            else:
-                logger.debug('No Legend defined... passing')
-
-            # dynamic legend  ----------------------------------
-            for dlegend in self.legends:
-                if dlegend[6] == 'wms' and (dlegend[8] is None or dlegend[8] == config["page_id"]) :
-                    self.insert_legend('wms', dlegend[0], dlegend[1], dlegend[2], dlegend[3], dlegend[4],
-                                       gs_vendor_options=dlegend[5],
-                                       style=dlegend[7])
-
+            for image in legends:
+                self.draw_legend(image)
 
             # graphics
             if 'graphics' in config:
@@ -1650,64 +1442,165 @@ class Pdf:
         merger.write(self.output)
 
 
-    def insert_map(self, serv_type, scale, srid, mapcenter_x, mapcenter_y, width, height, img_format,
-                   ll_x, ll_y, url, layers, quality=2, transparent=True, style=None, cql_filter=None, opacity=1,
-                   url_params=[]):
-        # insert map to canvas. Need savepdf() if used without generate
-        xmin, ymin, xmax, ymax = self.calc_bbox(scale, mapcenter_x, mapcenter_y, width, height)
-        timeout = strict_print_timeout() if self.strict else None
+    def layer_allowed(self, item, scale):
+        """True when the scale limits and the page formats of a layout layer allow this page."""
+        try:
+            size_allowed = self.pagesize in [PAGE_SIZES[name] for name in item["page_formats"]]
+        except KeyError:
+            size_allowed = True
+        return item.get("mindenomscale", -1) <= scale <= item.get("maxdenomscale", 100000000000) and size_allowed
 
-        if serv_type == 'wms':
-            img = self.wms_getmap(url, layers, [xmin, ymin, xmax, ymax],
-                                  quality * width * mm, quality * height * mm, srid, img_format, style,
-                                  cql_filter=cql_filter, opacity=opacity, url_params=url_params,
-                                  timeout=timeout, strict=self.strict)
 
-        elif serv_type == 'esri_rest':
-            img = self.esri_rest_getmap(url, layers, [xmin, ymin, xmax, ymax], width * mm, height * mm, srid,
-                                        img_format, transparent, quality, opacity=opacity,
-                                        timeout=timeout, strict=self.strict)
-        elif serv_type == 'ogcapi':
-            img = self.ogcapi_getmap(url, layers, [xmin, ymin, xmax, ymax],
-                                  quality * width * mm, quality * height * mm, srid, img_format, style,
-                                  cql_filter=cql_filter, opacity=opacity, url_params=url_params,
-                                  timeout=timeout, strict=self.strict)
-        elif self.strict:
-            raise ValueError('Service type not supported: {0}'.format(serv_type))
+    def layer_definition(self, config, url, layers):
+        """The dinamic_layers_definitions entry of a dynamic map, or an empty dict. The URL scheme does not count."""
+        try:
+            for item in config["dinamic_layers_definitions"]:
+                if (re.sub('^https?://', '', item["url"]) == re.sub('^https?://', '', url)
+                        and item["layers"] == layers):
+                    return item
+        except KeyError:
+            logger.debug('["No dinamic_layers_definitions... ')
+        return {}
+
+
+    def map_image(self, frame, serv_type, url, layers, img_format, quality, transparent=True, style=None,
+                  cql_filter=None, opacity=1, url_params=(), **fields):
+        """Builds the ServiceImage of one map. quality is a factor for wms and ogcapi, and the dpi for esri_rest."""
+        bbox = self.calc_bbox(frame.scale, frame.mapcenter[0], frame.mapcenter[1], frame.width, frame.height)
+        if serv_type == 'esri_rest':
+            image_url = self.esri_rest_getmap(url, layers, bbox, frame.width * mm, frame.height * mm, frame.srid,
+                                              img_format, transparent, quality)
         else:
-            logger.warning("Service type not supported.")
-            return False
-
-        if img is None:
-            return False
-
-        self.canvas.drawImage(img, ll_x * mm, ll_y * mm, width=width * mm, height=height * mm,
-                              mask='auto')
-        return True
+            getmap = self.wms_getmap if serv_type == 'wms' else self.ogcapi_getmap
+            image_url = getmap(url, layers, bbox, quality * frame.width * mm, quality * frame.height * mm, frame.srid,
+                               img_format, style, cql_filter=cql_filter, url_params=url_params)
+        return ServiceImage(image_url, box=(frame.x, frame.y, frame.width, frame.height), opacity=opacity, **fields)
 
 
-    def insert_legend(self, serv_type, url, layer, x, y, width, gs_vendor_options='', img_format="image/png",
-                      version='1.3.0', style=''):
-        if serv_type == 'wms':
-            timeout = strict_print_timeout() if self.strict else None
-            img = self.wms_GetLegendGraphic(url, layer, img_format, version,gs_vendor_options, style,
-                                            timeout=timeout, strict=self.strict)
-        elif self.strict:
-            raise ValueError('Service type not supported: {0}'.format(serv_type))
-        else:
-            logger.warning("Service type not supported.")
-            return
+    def collect_maps(self, config, frame):
+        """Lists the map images of a page in draw order."""
+        return (self.collect_layout_maps(config, 'basemap_layers', frame) + self.collect_dynamic_maps(config, frame)
+                + self.collect_layout_maps(config, 'top_layers', frame))
 
+
+    def collect_layout_maps(self, config, group, frame):
+        """Lists the map images of the basemap_layers or the top_layers of a page."""
+        is_basemap = group == 'basemap_layers'
+        images = []
+        for item in config.get(group, []):
+            title = item.get("title") or item.get("layers")
+            if item["serv_type"] == 'wms' and self.layer_allowed(item, frame.scale):
+                images.append(self.map_image(frame, 'wms', item["url"], item["layers"], item["format"],
+                                             item.get("quality", 2), style=item.get("style"),
+                                             cql_filter=item.get("cql_filter"), title=title, logo=item.get("logo")))
+            elif item["serv_type"] == 'esri_rest':
+                images.append(self.map_image(frame, 'esri_rest', item["url"], item["layers"] if is_basemap else None,
+                                             item["format"], item["dpi"], item["transparent"],
+                                             opacity=item["opacity"] if is_basemap else 1, title=title))
+        return images
+
+
+    def collect_dynamic_maps(self, config, frame):
+        """Lists the images of the add_map() maps of a page."""
+        images = []
+        for (serv_type, url, layers, page_id, img_format, quality, transparent, cql_filter, style, opacity, url_params,
+             attribution, title) in self.maps:
+            if page_id is not None and page_id not in (config["page_id"], config.get("page_sub_id")):
+                continue
+            title = title or layers
+            if serv_type == 'wms':
+                definition = self.layer_definition(config, url, layers)
+                if self.layer_allowed(definition, frame.scale):
+                    images.append(self.map_image(frame, serv_type, url, layers, img_format, quality, style=style,
+                                                 cql_filter=cql_filter, opacity=opacity, url_params=url_params,
+                                                 title=title, attribution=attribution, logo=definition.get("logo"),
+                                                 strings=definition.get("strings", [])))
+            elif serv_type in ('esri_rest', 'ogcapi'):
+                images.append(self.map_image(frame, serv_type, url, layers, img_format, quality, transparent,
+                                             opacity=opacity, title=title, attribution=attribution))
+        return images
+
+
+    def collect_legends(self, config):
+        """Lists the legend images of a page: the layout legends, then the add_legend() legends."""
+        images = []
+        for item in config.get("legends") or []:
+            if item["serv_type"] == 'wms':
+                url = self.wms_GetLegendGraphic(item["url"], item["layer"], version='1.3.0',
+                                                gs_vendor_options=item.get("gs_vendor_options", ''),
+                                                style=item.get("style", ''))
+                images.append(ServiceImage(url, item.get("title") or item["layer"],
+                                           (item["x"], item["y"], item["width"]), legend=True))
+        for url, layer, x, y, width, gs_vendor_options, serv_type, style, page_id in self.legends:
+            if serv_type == 'wms' and (page_id is None or page_id == config["page_id"]):
+                url = self.wms_GetLegendGraphic(url, layer, version='1.3.0', gs_vendor_options=gs_vendor_options,
+                                                style=style)
+                images.append(ServiceImage(url, layer, (x, y, width), legend=True))
+        return images
+
+
+    def decode_image(self, image):
+        """Decodes a fetched image. On a failure, a strict Pdf raises, and the default one keeps the title as missing."""
+        try:
+            return image.decode()
+        except Exception as err:
+            if self.strict:
+                raise PrintServiceError(image.service, err) from err
+            logger.warning('%s: %s', image.service, err)
+            missing = {"title": image.title or image.host, "legend": image.legend}
+            if missing not in self.missing_layers:
+                self.missing_layers.append(missing)
+            return None
+
+
+    def draw_map(self, image):
+        """Draws a map image with its logo, and keeps its strings and its attribution text for the page."""
+        img = self.decode_image(image)
         if img is not None:
-            if width is not None:
-                iw, ih = img.getSize()
-                iw *= 0.352778  # convert point to mm
-                ih *= 0.352778  # convert point to mm
-                aspect = float(ih) / float(iw)
-                h = width * aspect
-                self.canvas.drawImage(img, x * mm, y * mm, width=width * mm, height=h * mm)
-            else:
-                self.canvas.drawImage(img, x * mm, y * mm, mask='auto')
+            x, y, width, height = image.box
+            self.canvas.drawImage(img, x * mm, y * mm, width=width * mm, height=height * mm, mask='auto')
+            self.keep_attribution(image.attribution)
+
+        try:
+            for string in image.strings:
+                self.add_string(string["x"], string["y"], string["value"], string["font"], string["fontsize"],
+                                string["fontcolor"], string.get("page_id"))
+        except Exception as err:
+            logger.warning('Insert layer string error')
+
+        if image.logo:
+            self.draw_logo(image.logo)
+
+
+    def draw_logo(self, logo):
+        """Draws the logo of a layer. Its path is absolute or relative to the resources folder."""
+        try:
+            path, x, y, width = logo["path"], logo["x"], logo["y"], logo["width"]
+        except KeyError:
+            logger.debug('No Logo defined for this layer... ')
+            return
+        if not os.path.exists(path):
+            path = os.path.join(APP_RESOURCES, path)
+        self.canvas.saveState()
+        self.insert_img(path, x, y, width)
+        self.canvas.restoreState()
+
+
+    def draw_legend(self, image):
+        """Draws a legend image. With a width, it keeps the aspect of the image."""
+        img = self.decode_image(image)
+        if img is None:
+            return
+        x, y, width = image.box
+        if width is not None:
+            iw, ih = img.getSize()
+            iw *= 0.352778  # convert point to mm
+            ih *= 0.352778  # convert point to mm
+            aspect = float(ih) / float(iw)
+            h = width * aspect
+            self.canvas.drawImage(img, x * mm, y * mm, width=width * mm, height=h * mm)
+        else:
+            self.canvas.drawImage(img, x * mm, y * mm, mask='auto')
 
 
     def insert_string(self, x, y, txt, font="Helvetica", fontsize=10, fontcolor=None, mode=None, rotation=0):
@@ -1945,7 +1838,7 @@ class Pdf:
 
     @staticmethod
     def wms_getmap(server_url, layers, bbox, width, height, srs, img_format, styles=None, version='1.1.1',
-                   cql_filter=None, opacity=1, url_params=[], timeout=None, strict=False):
+                   cql_filter=None, url_params=[]):
         if styles is None:
             styles = ''
 
@@ -1976,24 +1869,11 @@ class Pdf:
                 url += '&{0}={1}'.format(p[0], p[1])
 
         logger.info("WMS: " + url)
-        try:
-            #For performance reasons, only change alpha pixel value if opacity is lower than one (changed by user)
-            if opacity == 1:
-                img = get_image(url, timeout)
-            else:
-                img = get_image_with_opacity(url, opacity, timeout)
-
-        except Exception as err:
-            if strict:
-                raise PrintServiceError(url.split('?')[0], err) from err
-            img = None
-            logger.warning(err)
-        return img
+        return url
 
 
     @staticmethod
-    def wms_GetLegendGraphic(server_url, layer, img_format="image/png", version='1.1.1',gs_vendor_options='', style='',
-                             timeout=None, strict=False):
+    def wms_GetLegendGraphic(server_url, layer, img_format="image/png", version='1.1.1',gs_vendor_options='', style=''):
         '''
         if (server_url[:7] == 'http://') or (server_url[:8] == 'https://'):
             url = server_url + "?"
@@ -2024,19 +1904,11 @@ class Pdf:
             url += '&legend_options=fontAntiAliasing:true;fontColor:0x000000;fontSize:10;bgColor:0xEEEEEE;dpi:180'
 
         logger.info("WMS: " + url)
-        try:
-            img = get_image(url, timeout)
-        except Exception as err:
-            if strict:
-                raise PrintServiceError(url.split('?')[0], err) from err
-            img = None
-            logger.warning(err)
-        return img
+        return url
 
 
     @staticmethod
-    def esri_rest_getmap(server_url, layers, bbox, width, height, srs, imgformat='PNG32', transparent=True, dpi=90, opacity=1,
-                         timeout=None, strict=False):
+    def esri_rest_getmap(server_url, layers, bbox, width, height, srs, imgformat='PNG32', transparent=True, dpi=90):
         if (server_url[:7] == 'http://') or (server_url[:8] == 'https://'):
             url = server_url
         else:
@@ -2060,22 +1932,11 @@ class Pdf:
             url += '&layers=%s' % layers
 
         logger.info("ESRI REST: " + url)
-        try:
-            #For performance reasons, only change alpha pixel value if opacity is lower than one (changed by user)
-            if opacity == 1:
-                img = get_image(url, timeout)
-            else:
-                img = get_image_with_opacity(url, opacity, timeout)
-        except Exception as err:
-            if strict:
-                raise PrintServiceError(url.split('?')[0], err) from err
-            img = None
-            logger.warning(err)
-        return img
+        return url
 
     @staticmethod
     def ogcapi_getmap(server_url, layers, bbox, width, height, srs, img_format='png', styles=None, version='1.1.1',
-                   cql_filter=None, opacity=1, url_params=[], timeout=None, strict=False):
+                   cql_filter=None, url_params=[]):
         if styles is None:
             styles = ''
 
@@ -2101,19 +1962,7 @@ class Pdf:
                 url += '&{0}={1}'.format(p[0], p[1])
 
         logger.info("OGCAPI: " + url)
-        try:
-            #For performance reasons, only change alpha pixel value if opacity is lower than one (changed by user)
-            if opacity == 1:
-                img = get_image(url, timeout)
-            else:
-                img = get_image_with_opacity(url, opacity, timeout)
-
-        except Exception as err:
-            if strict:
-                raise PrintServiceError(url.split('?')[0], err) from err
-            img = None
-            logger.warning(err)
-        return img
+        return url
 
 
     def draw_circle(self, x1, y1, point_size, stroke_color, fill=False, fillcolor=None):

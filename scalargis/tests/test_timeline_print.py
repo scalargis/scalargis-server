@@ -6,7 +6,7 @@ from urllib.parse import parse_qs, urlsplit
 from flask import Flask
 from PIL import Image
 
-from app.utils.pdf_layout import Pdf
+from app.utils.pdf_layout import Pdf, get_image
 from app.utils.print_layers import client_layer_url_params
 
 
@@ -35,10 +35,10 @@ def test_print_keeps_time_and_auth_values_without_query_injection():
         time = '2024-01-01T12:00:00+01:00&layers=private'
         descriptor = ';'.join(['wms', 'url', 'public', '1', '0', '0', '', '', 'image/png', 'a+b&x=y', time])
         with Flask('timeline-print-test').app_context():
-            image = Pdf.wms_getmap(
+            image = get_image(Pdf.wms_getmap(
                 f'http://127.0.0.1:{server.server_port}/wms', 'public', [0, 0, 1, 1], 2, 2, 3857, 'image/png',
-                url_params=client_layer_url_params(descriptor), timeout=5, strict=True,
-            )
+                url_params=client_layer_url_params(descriptor),
+            ))
         assert image.getSize() == (2, 2)
         assert seen[0]['TIME'] == [time]
         assert seen[0]['layers'] == ['public']

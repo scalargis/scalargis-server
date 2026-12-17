@@ -107,8 +107,8 @@ def output_title(title, form_fields):
     return title
 
 
-def client_layer_attributions(request, layer_count):
-    """The text of each layers[] entry from layersAttributions, or no text when the param does not pair with them."""
+def client_layer_texts(request, name, layer_count):
+    """The text of each layers[] entry from the JSON array param name, or no text when it does not pair with them."""
     logger = logging.getLogger(__name__)
     no_texts = [None] * layer_count
 
@@ -116,16 +116,16 @@ def client_layer_attributions(request, layer_count):
         return no_texts
 
     try:
-        attributions = json.loads(request.values['layersAttributions'])
+        texts = json.loads(request.values[name])
     except (KeyError, TypeError, ValueError) as err:
-        logger.warning('layersAttributions is missing or not valid, the print has no attribution: {0}'.format(err))
+        logger.warning('{0} is missing or not valid, the print goes on with no text from it: {1}'.format(name, err))
         return no_texts
 
-    if not isinstance(attributions, list) or len(attributions) != layer_count:
-        logger.warning('layersAttributions does not pair with layers[], the print has no attribution')
+    if not isinstance(texts, list) or len(texts) != layer_count:
+        logger.warning('{0} does not pair with layers[], the print goes on with no text from it'.format(name))
         return no_texts
 
-    return [item if isinstance(item, str) else None for item in attributions]
+    return [item if isinstance(item, str) else None for item in texts]
 
 
 def viewer_generate_pdf(code, user, request=request, output_id=None, on_output=None):
@@ -301,8 +301,9 @@ def draw_print_pdf(request, print, layout, scale, srid, geomWKT, extentWKT, draw
                 p.add_widget_input(widget_layout)
 
     if print.free_printing:
-        attributions = client_layer_attributions(request, len(client_layers))
-        for l, attribution in zip(client_layers, attributions):
+        attributions = client_layer_texts(request, 'layersAttributions', len(client_layers))
+        titles = client_layer_texts(request, 'layersTitles', len(client_layers))
+        for l, attribution, layer_title in zip(client_layers, attributions, titles):
             max_scale = 0
             min_scale = 0
             wms_style = None
@@ -325,7 +326,7 @@ def draw_print_pdf(request, print, layout, scale, srid, geomWKT, extentWKT, draw
             if (min_scale == 0 or scale <= min_scale) and (max_scale == 0 or scale >= max_scale):
                 p.add_map(l.split(';')[0], l.split(';')[1], l.split(';')[2], page_id=100, cql_filter=l.split(';')[6],
                           style=wms_style, img_format=wms_format, opacity=opacity, url_params=url_params,
-                          attribution=attribution)
+                          attribution=attribution, title=layer_title)
 
     p.set_wkt_and_center(geomWKT, extentWKT)
     p.populate_string("planta_id", print_number)
@@ -360,7 +361,8 @@ def draw_print_pdf(request, print, layout, scale, srid, geomWKT, extentWKT, draw
     with open(os.path.join(settings.APP_TMP_DIR, filename), 'wb') as f:
         f.write(pdf_file)
 
-    return {"filename": filename, "url": url_for('file.get', filename=filename), "planta_id": print.id}
+    return {"filename": filename, "url": url_for('file.get', filename=filename), "planta_id": print.id,
+            "missing_layers": p.missing_layers}
 
 
 def viewer_merge_pdf(user, request=request, trusted_paths=False):

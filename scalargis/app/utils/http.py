@@ -13,6 +13,7 @@ from requests.adapters import HTTPAdapter
 
 HTTP_POOL_SIZE = 32
 HTTP_USER_AGENT = 'ScalarGIS'
+PDF_READ_TIMEOUT = 60
 PDF_STRICT_READ_TIMEOUT = 30
 
 _session = None
@@ -173,11 +174,13 @@ def http_timeout():
     return connect, read
 
 
-def strict_print_timeout():
-    """Returns the (connect, read) timeout of a strict print fetch, with PDF_STRICT_READ_TIMEOUT as the read value."""
-    timeout = http_timeout()
-    connect = timeout[0] if timeout else None
-    return connect, _env_seconds('PDF_STRICT_READ_TIMEOUT') or PDF_STRICT_READ_TIMEOUT
+def print_timeout(strict=False):
+    """Returns the (connect, read) timeout of a print fetch. The read value is also the connect value when none is set."""
+    if strict:
+        read = _env_seconds('PDF_STRICT_READ_TIMEOUT') or PDF_STRICT_READ_TIMEOUT
+    else:
+        read = _env_seconds('PDF_READ_TIMEOUT') or PDF_READ_TIMEOUT
+    return _env_seconds('HTTP_CONNECT_TIMEOUT') or read, read
 
 
 class TimeoutSession(requests.Session):
