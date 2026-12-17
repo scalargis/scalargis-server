@@ -63,6 +63,21 @@ HOST_TIMEOUT_LIMIT = 2
 DEADLINE_MARGIN_SECONDS = 60
 
 MapFrame = namedtuple('MapFrame', 'scale srid mapcenter x y width height')
+WMS_GETMAP_KEYS = ('service', 'version', 'request', 'layers', 'styles', 'bbox', 'width', 'height', 'srs', 'transparent',
+                   'format')
+WMS_LEGEND_KEYS = ('service', 'request', 'version', 'layer', 'format', 'style', 'legend_options')
+OGCAPI_KEYS = ('bbox', 'width', 'height', 'crs', 'bbox-crs', 'f')
+
+
+def service_url(server_url, keys):
+    """The service URL with its own query minus the given keys, ready for the next parameter."""
+    url = replace_geoserver_url(server_url)
+    if url[:7] != 'http://' and url[:8] != 'https://':
+        url = 'http://' + url
+    base, _, query = url.partition('?')
+    drop = {key.lower() for key in keys}
+    kept = [pair for pair in query.split('&') if pair and pair.partition('=')[0].lower() not in drop]
+    return base + '?' + ''.join(pair + '&' for pair in kept)
 
 
 def db_var_reference(txt):
@@ -1842,12 +1857,8 @@ class Pdf:
         if styles is None:
             styles = ''
 
-        url = replace_geoserver_url(server_url)
-
-        if (url[:7] == 'http://') or (url[:8] == 'https://'):
-            url = url + "?"
-        else:
-            url = 'http://%s?' % url
+        keys = WMS_GETMAP_KEYS + (('cql_filter',) if cql_filter else ()) + tuple(p[0] for p in url_params or ())
+        url = service_url(server_url, keys)
 
         url = url.replace('/gwc/service/', '/')  # for urls using GeoWebCache !
 
@@ -1882,12 +1893,7 @@ class Pdf:
 
         url = replace_geoserver_url(url)
         '''
-        url = replace_geoserver_url(server_url)
-
-        if (url[:7] == 'http://') or (url[:8] == 'https://'):
-            url = url + "?"
-        else:
-            url = 'http://%s?' % url
+        url = service_url(server_url, WMS_LEGEND_KEYS)
 
         url += 'service=WMS'
         url += '&request=GetLegendGraphic'
@@ -1940,12 +1946,8 @@ class Pdf:
         if styles is None:
             styles = ''
 
-        url = replace_geoserver_url(server_url)
-
-        if (url[:7] == 'http://') or (url[:8] == 'https://'):
-            url = url + "?"
-        else:
-            url = 'http://%s?' % url
+        keys = OGCAPI_KEYS + (('cql_filter',) if cql_filter else ()) + tuple(p[0] for p in url_params or ())
+        url = service_url(server_url, keys).rstrip('&')
 
         #url += '&layers=%s' % urllib.parse.quote(layers)  # cm_faro:municipal_ln
         #url += '&styles=%s' % styles
