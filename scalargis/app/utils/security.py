@@ -698,6 +698,14 @@ def is_admin_or_manager(user):
     return is_admin_manager
 
 
+def can_see_all_stats(user):
+    """True for an admin, a manager, or a user with a role of the BACKOFFICE_CONFIG list stats.roles."""
+    if is_admin_or_manager(user):
+        return True
+    stats = ((current_app.config.get('BACKOFFICE_CONFIG') or {}).get('config') or {}).get('stats') or {}
+    return bool(set(stats.get('roles') or []).intersection(get_user_roles(user)))
+
+
 def can_edit(user, record):
     """True when the user is an admin or a manager, or owns the record. A record with no owner column needs a manager."""
     if user is None or user.id is None:

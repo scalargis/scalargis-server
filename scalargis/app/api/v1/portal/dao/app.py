@@ -17,7 +17,7 @@ from app.utils import geo
 from app.utils import constants
 from app.utils.constants import ROLE_ANONYMOUS
 from app.utils.settings import get_site_settings, get_config_value
-from app.utils.security import get_roles_names, get_user_roles, is_admin_or_manager
+from app.utils.security import get_roles_names, get_user_roles, is_admin_or_manager, can_see_all_stats
 from app.utils.mailing import send_mail
 from app.utils.http import get_host_url, get_script_root, get_base_url, http_session
 from app.utils import auditoria
@@ -1070,7 +1070,7 @@ def get_app_backoffice():
 
     #-- Stats --
     if 'stats' in backoffice_cfg.get('config'):
-        is_admin = is_admin_or_manager(user)
+        is_admin = can_see_all_stats(user)
 
         if not is_admin or (is_admin and not 'viewers' in backoffice_cfg.get('config')['stats']):
             qy = db.session.query(Viewer.id, Viewer.name)

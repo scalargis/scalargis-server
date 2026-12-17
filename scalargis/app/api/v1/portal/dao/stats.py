@@ -5,7 +5,7 @@ from sqlalchemy import text
 from app.database import db
 from app import get_db_schema
 from app.utils import local_time_zone
-from app.utils.security import is_admin_or_manager
+from app.utils.security import can_see_all_stats
 from ...endpoints import get_user
 
 
@@ -23,7 +23,7 @@ def get_viewer_visits(request):
     user = get_user(request)
 
     owner_id = None
-    if user and not is_admin_or_manager(user):
+    if user and not can_see_all_stats(user):
         owner_id = user.id
 
     rows = db.session.execute(text(
