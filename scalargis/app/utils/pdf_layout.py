@@ -43,7 +43,7 @@ from xml.sax.saxutils import escape, quoteattr
 from app.database import db
 from app import get_db_schema
 from app.models.portal import PrintElement
-from app.runner.runner import job_seconds_left
+from app.runner.runner import job_seconds_left, max_run_seconds
 from app.utils import geo, local_now
 from app.utils.http import replace_geoserver_url, http_session, print_timeout
 
@@ -187,7 +187,7 @@ class ServiceImage:
     @property
     def host(self):
         """The host and the port of the URL."""
-        return re.split('[/?]', self.url)[2].rpartition('@')[2]
+        return re.split('[/?]', self.url.partition('//')[2])[0].rpartition('@')[2]
 
     def decode(self):
         """Returns the image for the canvas. Raises the error of the fetch or of the content."""
@@ -203,8 +203,8 @@ class ServiceImage:
 
 
 def print_deadline():
-    """The time.monotonic() value at which a print stops its fetches."""
-    return time.monotonic() + job_seconds_left() - DEADLINE_MARGIN_SECONDS
+    """The time.monotonic() value at which a print stops its fetches. A short job limit keeps half of it for them."""
+    return time.monotonic() + job_seconds_left() - min(DEADLINE_MARGIN_SECONDS, max_run_seconds() / 2)
 
 
 def _fetch_image(image, timeout, deadline, answers):
