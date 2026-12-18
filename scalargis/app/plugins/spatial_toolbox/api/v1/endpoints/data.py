@@ -45,6 +45,9 @@ class convert2geojson(Resource):
                                     'Access-Control-Allow-Methods': 'POST',
                                     'Access-Control-Allow-Headers': 'Origin, X-Requested-With, Content-Type, Accept, X-API-KEY'
                                     }
+        except ValueError as e:
+            logger.warning('Upload not readable: %s', e)
+            return {"Success": False, "Message": 'O ficheiro não é válido.', "Data": None}, 400
         except Exception as e:
             logger.error(e)
             return {"Success": False, "Message": 'Erro ao processar o ficheiro.', "Data": None}, 500

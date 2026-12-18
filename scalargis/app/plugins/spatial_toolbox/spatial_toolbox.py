@@ -3,8 +3,6 @@ import os
 import os.path
 import site
 
-import fiona
-
 from flask import Blueprint, request
 
 from app.main import app
@@ -89,10 +87,10 @@ def convert_file_to_geojson():
         else:
             return {"Success": False, "Message": None, "Data": None}, 200
 
-    except fiona.errors.DriverError as e:
-        logger.error(e)
-        return {"success": False, "message": 'O ficheiro não é válido.', "data": None}, 500
+    except ValueError as e:
+        logger.warning('Upload not readable: %s', e)
+        return {"Success": False, "Message": 'O ficheiro não é válido.', "Data": None}, 400
     except Exception as e:
         logger.error(e)
-        return {"success": False, "Message": 'Erro ao processar o ficheiro.', "data": None}, 500
+        return {"Success": False, "Message": 'Erro ao processar o ficheiro.', "Data": None}, 500
 

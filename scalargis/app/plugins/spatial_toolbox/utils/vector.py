@@ -2,6 +2,7 @@ import logging
 import os
 import os.path
 import json
+import posixpath
 import uuid
 import zipfile
 
@@ -9,6 +10,8 @@ import fiona
 from fiona import crs as fiona_crs
 
 from instance import settings
+
+ZIP_DATASET_EXTENSIONS = ('.shp', '.dxf', '.geojson', '.gml', '.gpkg')
 
 
 def _enable_kml_drivers():
@@ -124,6 +127,23 @@ def _export_shapefile_zip(features, record, schema_props, crs, file_uuid):
     return zip_path, 'export.zip', 'application/zip'
 
 
+def _zip_source_path(filepath):
+    """Returns the fiona path of a zip, with the inner folder when the zip has no file at its root."""
+    source_path = 'zip://' + filepath
+    if not zipfile.is_zipfile(filepath):
+        return source_path
+
+    with zipfile.ZipFile(filepath) as zf:
+        names = [n for n in zf.namelist()
+                 if not n.endswith('/') and not n.startswith('__MACOSX/') and not posixpath.basename(n).startswith('.')]
+
+    datasets = [n for n in names if posixpath.splitext(n)[1].lower() in ZIP_DATASET_EXTENSIONS]
+    if not datasets or any('/' not in n for n in datasets):
+        return source_path
+
+    return source_path + '!' + datasets[0]
+
+
 def convert_to_geojson_create_layer(file, persist=True):
     logger = logging.getLogger(__name__)
 
@@ -155,7 +175,7 @@ def convert_to_geojson_create_layer(file, persist=True):
 
         source_path = filepath
         if os.path.splitext(file.filename)[1].lower() == '.zip':
-            source_path = 'zip://' + filepath
+            source_path = _zip_source_path(filepath)
 
         file_uuid = str(uuid.uuid4().hex)
 
