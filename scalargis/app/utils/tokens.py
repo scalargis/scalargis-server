@@ -1,5 +1,9 @@
 """API token and mail link token formats, independent of the Flask-Security version."""
+import hashlib
+import threading
+import time
 import uuid
+from collections import OrderedDict
 from datetime import timedelta
 
 from flask import current_app
@@ -16,6 +20,45 @@ API_TOKEN_MAX_AGE_DAYS = 150
 _DEFAULT_WITHIN = {ACTIVATION_WITHIN_KEY: timedelta(hours=24), RESET_WITHIN_KEY: timedelta(hours=2)}
 
 _hashing = CryptContext(schemes=["sha256_crypt", "hex_md5"], deprecated=["hex_md5"])
+
+VERIFIED_CACHE_SIZE = 1024
+VERIFIED_CACHE_SECONDS = 600
+_clock = time.monotonic
+_verified = OrderedDict()
+_verified_lock = threading.Lock()
+
+
+def _part(value):
+    raw = value if isinstance(value, bytes) else (value or "").encode("utf-8")
+    return len(raw).to_bytes(8, "big") + raw
+
+
+def _verified_key(token, stored_password):
+    return hashlib.sha256(_part(token) + _part(stored_password)).hexdigest()
+
+
+def _is_verified(key):
+    with _verified_lock:
+        stamp = _verified.get(key)
+        if stamp is None:
+            return False
+        if _clock() - stamp >= VERIFIED_CACHE_SECONDS:
+            del _verified[key]
+            return False
+        return True
+
+
+def _remember_verified(key):
+    now = _clock()
+    with _verified_lock:
+        _verified.pop(key, None)
+        _verified[key] = now
+        while _verified:
+            oldest = next(iter(_verified))
+            if len(_verified) > VERIFIED_CACHE_SIZE or now - _verified[oldest] >= VERIFIED_CACHE_SECONDS:
+                del _verified[oldest]
+            else:
+                break
 
 
 def _serializer(salt):
@@ -63,9 +106,14 @@ def user_from_auth_token(token, max_age=None):
     if not (isinstance(data, list) and len(data) == 2):
         return None
     user = _find(data[0])
-    if user and _verify(data[1], user.password) and user.is_active:
-        return user
-    return None
+    if not user:
+        return None
+    key = _verified_key(token, user.password)
+    if not _is_verified(key):
+        if not _verify(data[1], user.password):
+            return None
+        _remember_verified(key)
+    return user if user.is_active else None
 
 
 def within(key):

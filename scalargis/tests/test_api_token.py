@@ -66,6 +66,13 @@ def flask_app():
         db.session.remove()
 
 
+@pytest.fixture(autouse=True)
+def empty_verified_cache():
+    tokens._verified.clear()
+    yield
+    tokens._verified.clear()
+
+
 @pytest.fixture
 def client(flask_app):
     return flask_app.test_client()
@@ -96,6 +103,51 @@ def test_token_past_max_age_is_refused(client, monkeypatch):
     assert account(client, login(client)).status_code == 200
     assert account(client, old_token(monkeypatch, 149)).status_code == 200
     assert account(client, old_token(monkeypatch, 151)).status_code == 401
+
+
+def test_second_call_skips_the_password_check(client, monkeypatch):
+    token = login(client)
+    tokens._verified.clear()
+    calls = []
+    real_verify = tokens._verify
+    monkeypatch.setattr(tokens, '_verify', lambda hashed, value: calls.append(1) or real_verify(hashed, value))
+
+    assert account(client, token).status_code == 200
+    assert account(client, token).status_code == 200
+    assert len(calls) == 1
+
+
+def test_cached_token_is_refused_after_a_password_change(client):
+    token = login(client)
+    assert account(client, token).status_code == 200
+
+    row = user()
+    row.password = hash_password(NEW_PASSWORD)
+    db.session.commit()
+
+    assert account(client, token).status_code == 401
+
+
+def test_cached_token_is_refused_after_a_deactivation(client):
+    token = login(client)
+    assert account(client, token).status_code == 200
+    assert tokens.user_from_auth_token(token).username == 'ana'
+
+    row = user()
+    row.active = False
+    db.session.commit()
+
+    assert tokens.user_from_auth_token(token) is None
+    assert account(client, token).status_code == 401
+
+
+def test_cached_token_is_refused_past_the_max_age(client, flask_app, monkeypatch):
+    token = old_token(monkeypatch, 149)
+    assert account(client, token).status_code == 200
+
+    flask_app.config[tokens.API_TOKEN_MAX_AGE_KEY] = 100
+
+    assert account(client, token).status_code == 401
 
 
 def test_password_change_needs_the_current_password(client):
