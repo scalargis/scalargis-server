@@ -1,8 +1,8 @@
 import logging
 import os
 import os.path
-import site
 
+import osgeo
 from flask import Blueprint, request
 
 from app.main import app
@@ -29,20 +29,20 @@ api.init_app(module_api)
 api.add_namespace(v1_spatial_toolbox_ns)
 
 # Set PROJ and GDAL paths
-venv_folder = site.getsitepackages()[1]
+osgeo_folder = os.path.dirname(osgeo.__file__)
 if 'PROJ_LIB_PATH' in app.config.keys() and app.config['PROJ_LIB_PATH']:
     if os.path.isdir(app.config['PROJ_LIB_PATH']):
         os.environ['PROJ_LIB'] = app.config['PROJ_LIB_PATH']
 else:
-    if os.path.isdir(os.path.join(venv_folder, 'osgeo/data/proj')):
-        os.environ['PROJ_LIB'] = os.path.join(venv_folder, 'osgeo/data/proj')
+    if os.path.isdir(os.path.join(osgeo_folder, 'data/proj')):
+        os.environ['PROJ_LIB'] = os.path.join(osgeo_folder, 'data/proj')
 
 if 'GDAL_DATA_PATH' in app.config.keys() and app.config['GDAL_DATA_PATH']:
     if os.path.isdir(app.config['GDAL_DATA_PATH']):
         os.environ['GDAL_DATA'] = app.config['GDAL_DATA_PATH']
 else:
-    if os.path.isdir(os.path.join(venv_folder, 'osgeo/data/gdal')):
-        os.environ['GDAL_DATA'] = os.path.join(venv_folder, 'osgeo/data/gdal')
+    if os.path.isdir(os.path.join(osgeo_folder, 'data/gdal')):
+        os.environ['GDAL_DATA'] = os.path.join(osgeo_folder, 'data/gdal')
 
 try:
     created = setup_db()
