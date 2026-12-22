@@ -6,5 +6,4 @@ APP_UPLOADS = path.join(path.dirname(LOCAL_PATH), 'uploads')
 APP_RESOURCES = path.join(path.dirname(LOCAL_PATH), 'resources')
 APP_TMP_DIR = path.join(path.dirname(LOCAL_PATH), 'tmp')
 
-# max upload file size (KB)
-UPLOAD_MAXFILESIZE = 2048
+UPLOAD_MAXFILESIZE = int(environ.get('UPLOAD_MAXFILESIZE') or 2048)
