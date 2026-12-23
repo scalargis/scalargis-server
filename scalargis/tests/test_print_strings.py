@@ -2,7 +2,7 @@ from io import BytesIO
 
 import pytest
 from flask import Flask
-from PyPDF2 import PdfReader
+from pypdf import PdfReader
 
 from app.utils import pdf_layout
 

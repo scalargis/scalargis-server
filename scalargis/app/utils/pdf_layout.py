@@ -10,8 +10,7 @@ from reportlab.platypus import Table, TableStyle
 from reportlab.lib.enums import TA_JUSTIFY  # , TA_LEFT, TA_CENTER
 from reportlab.lib.colors import Color
 
-#from PyPDF2 import PdfFileWriter, PdfFileReader, PdfFileMerger
-from PyPDF2 import PdfWriter, PdfReader, PdfMerger
+from pypdf import PdfWriter, PdfReader
 
 import qrcode
 import requests
@@ -1440,9 +1439,8 @@ class Pdf:
         dynamic_pdf = PdfReader(self.output)
 
         writer = PdfWriter()
-        page = dynamic_pdf.pages[0]
+        page = writer.add_page(dynamic_pdf.pages[0])
         page.merge_page(pdf_file.pages[0])
-        writer.add_page(dynamic_pdf.pages[0])
 
         writer.write(self.output)
 
@@ -1451,9 +1449,10 @@ class Pdf:
         # append the second pdf to the first one .....
         first = PdfReader(first)
         second = PdfReader(second)
-        merger = PdfMerger()
+        merger = PdfWriter()
         merger.append(first)
         merger.append(second)
+        self.output = BytesIO()
         merger.write(self.output)
 
 
