@@ -272,3 +272,15 @@ def test_disabled_account_gets_no_reset(client, mails):
     answer = set_password(client, reset, OTHER_PASSWORD)
     assert answer.status_code == 401
     assert 'token' not in answer.get_json()
+
+
+def test_activation_link_is_refused_after_an_email_change(client, mails):
+    admin = add_admin()
+    _, token = register(client, mails)
+    form = {'name': 'ana', 'username': 'ana', 'email': 'rui@example.org', 'active': False, 'roles': [], 'groups': []}
+    saved = client.put('/api/security/users/{0}'.format(user().id), json=form,
+                       headers={'X-API-KEY': admin.get_auth_token()})
+    assert saved.status_code == 200 and saved.get_json()['state'] == 'pending'
+
+    assert confirm(client, token).status_code == 401
+    assert not user().active

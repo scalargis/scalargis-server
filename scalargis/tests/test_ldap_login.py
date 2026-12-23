@@ -12,7 +12,7 @@ from app.models.security import Role, User
 from app.api.v1.endpoints import ns_authentication
 import app.api.v1.endpoints.security
 from app.utils import security as app_security, tokens
-from app.utils.tests.test_ldap_auth import PASSWORDS, SEARCH_BIND, USER_DN, ldap
+from app.utils.tests.test_ldap_auth import DIRECT_CREDENTIALS, PASSWORDS, SEARCH_BIND, USER_DN, ldap
 from tests.test_owner_gates import create_tables
 
 
@@ -90,3 +90,29 @@ def test_directory_account_follows_the_directory(client, ldap, monkeypatch):
     monkeypatch.setattr(app_security, 'Connection', unreachable)
     assert login(client, 'new-secret').status_code == 200
     assert login(client, 'secret').status_code == 401
+
+
+BROKEN_DIRECTORY = {**SEARCH_BIND, 'LDAP_BIND_USER_PASSWORD': 'wrong-service-password'}
+
+
+def use_directories(monkeypatch, *configs):
+    managers = []
+    for config in configs:
+        manager = app_security.LDAPLoginManager()
+        manager.init_config(config)
+        managers.append(manager)
+    monkeypatch.setattr(app_security, 'ldap_managers', managers)
+
+
+def test_failed_directory_does_not_stop_the_next_one(client, monkeypatch):
+    mark_as_directory_account()
+    use_directories(monkeypatch, BROKEN_DIRECTORY, SEARCH_BIND)
+    assert login(client, 'secret').status_code == 200
+
+
+def test_refusal_wins_over_an_unreachable_directory(client, monkeypatch):
+    mark_as_directory_account()
+    use_directories(monkeypatch, BROKEN_DIRECTORY)
+    assert login(client, 'local-pw').status_code == 200
+    use_directories(monkeypatch, BROKEN_DIRECTORY, DIRECT_CREDENTIALS)
+    assert login(client, 'local-pw').status_code == 401
