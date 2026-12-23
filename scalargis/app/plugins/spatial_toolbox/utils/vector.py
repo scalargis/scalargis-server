@@ -12,6 +12,8 @@ from fiona import crs as fiona_crs
 from instance import settings
 
 ZIP_DATASET_EXTENSIONS = ('.shp', '.dxf', '.geojson', '.gml', '.gpkg')
+UPLOAD_DRIVERS = ['ESRI Shapefile', 'DXF', 'GML', 'KML', 'LIBKML', 'GPKG', 'GeoJSON', 'GeoJSONSeq', 'ESRIJSON',
+                  'TopoJSON']
 
 
 def _enable_kml_drivers():
@@ -179,7 +181,7 @@ def convert_to_geojson_create_layer(file, persist=True):
 
         file_uuid = str(uuid.uuid4().hex)
 
-        with fiona.open(source_path, 'r', encoding='utf-8') as source:
+        with fiona.open(source_path, 'r', encoding='utf-8', enabled_drivers=UPLOAD_DRIVERS) as source:
             metadata['driver'] = source.driver
             metadata['crs'] = source.meta.get('crs').get('init').upper() if 'init' in source.meta.get('crs')\
                 else fiona_crs.to_string(source.meta.get('crs'))
