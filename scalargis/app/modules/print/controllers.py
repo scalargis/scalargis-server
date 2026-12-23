@@ -2,6 +2,7 @@ import json
 import uuid
 import logging
 import os.path
+from xml.sax.saxutils import escape
 
 from flask import current_app, request, jsonify, url_for
 from flask_security import current_user
@@ -351,7 +352,8 @@ def draw_print_pdf(request, print, layout, scale, srid, geomWKT, extentWKT, draw
 
     if form_fields:
         for key in form_fields:
-            p.populate_paragraph(key, form_fields[key])
+            value = form_fields[key]
+            p.populate_paragraph(key, escape(value) if isinstance(value, str) else value)
 
     p.generate(json_config, scale=scale, srid=srid)
     pdf_file = p.getpdf()
