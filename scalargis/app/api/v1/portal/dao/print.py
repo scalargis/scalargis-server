@@ -14,7 +14,7 @@ from geoalchemy2 import shape
 from app.database import db
 from ..parsers import *
 from app.models.security import Role
-from app.utils.security import is_admin_or_manager, can_edit
+from app.utils.security import is_admin_or_manager, can_edit, get_user_roles
 from app.models.portal import Print, PrintGroup, PrintElement, PrintLayout, PrintGroupPrint, \
     PrintGroupChild, PrintGroupLayout, Viewer, ViewerPrint, ViewerPrintGroup
 from ...endpoints import get_user
@@ -444,14 +444,11 @@ def get_print_group_by_filter(request):
 
     user = get_user(request)
 
-    owner_id = None
-    if user and not is_admin_or_manager(user):
-        owner_id = user.id
-
     qy = PrintGroup.query
 
-    if owner_id:
-        qy = qy.filter(PrintGroup.owner_id == owner_id)
+    if not is_admin_or_manager(user):
+        qy = qy.filter(PrintGroup.is_active.isnot(False),
+                       or_(~PrintGroup.roles.any(), PrintGroup.roles.any(Role.name.in_(get_user_roles(user)))))
 
     for key in filter:
         kf = key

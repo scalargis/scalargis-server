@@ -121,3 +121,17 @@ def test_attachment_needs_a_reader_of_the_message(client):
         answer = client.get(url, headers=key(name))
         assert answer.status_code == 200
         assert answer.data == b'private plan'
+
+
+def test_print_groups_of_a_plain_user(client):
+    url = '/api/portal/prints/groups'
+    group = db.session.get(PrintGroup, 1)
+    group.roles.append(Role.query.filter_by(name=ROLE_MANAGER).one())
+    db.session.add(PrintGroup(id=3, code='g3', title='g3', is_active=False))
+    db.session.commit()
+    for name, ids in (('other', [2]), ('boss', [1, 2, 3])):
+        answer = client.get(url, headers=key(name))
+        assert answer.status_code == 200
+        assert sorted(item['id'] for item in answer.json['items']) == ids
+    assert client.post(url, json={'code': 'g4', 'title': 'g4'}, headers=key('other')).status_code == 401
+    assert remaining(PrintGroup) == [1, 2, 3]

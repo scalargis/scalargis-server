@@ -212,7 +212,7 @@ class PrintGroupList(Resource):
     @ns.marshal_with(print_group_api_model, code=201)
     def post(self):
         '''Create a new print group'''
-        if (check_user(request, [ROLE_AUTHENTICATED])):
+        if (check_user(request, [ROLE_ADMIN, ROLE_MANAGER])):
             item = dao_print.create_print_group(request.json)
             return item, 201, {'Access-Control-Allow-Origin': '*',
                 'Access-Control-Allow-Methods': 'POST',
