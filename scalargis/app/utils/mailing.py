@@ -1,8 +1,11 @@
+import base64
 import logging
 import os
+import re
 import smtplib
 import socket
 import ssl
+from collections import namedtuple
 from email import charset, encoders
 from email.mime.base import MIMEBase
 from email.mime.image import MIMEImage
@@ -12,6 +15,7 @@ from email.utils import formataddr, parseaddr
 
 from flask import current_app, has_app_context
 
+from app import runner
 from app.database import db
 from app.models.portal import SiteSettings
 from app.utils.decorators import async_task
@@ -22,6 +26,10 @@ logger = logging.getLogger(__name__)
 STARTTLS_MODES = ('never', 'auto', 'required')
 DEFAULT_STARTTLS = 'never'
 DEFAULT_TIMEOUT = 15
+MAIL_JOB = 'mail.send'
+RETRY_WAITS = (60, 300, 1500, 7500, 37500)
+
+Outcome = namedtuple('Outcome', 'ok sent retry refused code')
 
 _CONFIG_KEYS = {
     'smtp_server': 'SCALARGIS_SMTP_SERVER',
@@ -151,6 +159,30 @@ def _text_part(body, subtype):
     return MIMEText(body, subtype, cs)
 
 
+def _content(item):
+    """The bytes of an attachment or inline image, from its base64 data or else its file."""
+    if item.get('data') is not None:
+        return base64.b64decode(item['data'])
+    with open(item['filepath'], 'rb') as fh:
+        return fh.read()
+
+
+def _packed_attachment(attachment):
+    """An attachment with its bytes inside, which needs no file."""
+    return {'filename': attachment.get('filename') or os.path.basename(attachment.get('filepath')),
+            'data': base64.b64encode(_content(attachment)).decode('ascii')}
+
+
+def _packed_image(image):
+    """An inline image with its bytes inside, or None when its file is missing."""
+    filepath = image.get('filepath')
+    if not filepath or not os.path.isfile(filepath):
+        logger.warning('Send mail: inline image missing on disk: cid=%s path=%s', image.get('cid'), filepath)
+        return None
+    return {'cid': image.get('cid'), 'filename': image.get('filename') or os.path.basename(filepath),
+            'mimetype': image.get('mimetype'), 'data': base64.b64encode(_content(image)).decode('ascii')}
+
+
 def _attach_inline_image(container, image):
     filepath = image.get('filepath')
     cid = image.get('cid')
@@ -158,24 +190,21 @@ def _attach_inline_image(container, image):
     mimetype = image.get('mimetype') or 'image/png'
     subtype = mimetype.split('/', 1)[1] if '/' in mimetype else 'png'
 
-    if not filepath or not os.path.isfile(filepath):
+    if image.get('data') is None and (not filepath or not os.path.isfile(filepath)):
         logger.warning('Send mail: inline image missing on disk: cid=%s path=%s', cid, filepath)
         return
 
-    with open(filepath, 'rb') as fh:
-        part = MIMEImage(fh.read(), _subtype=subtype)
+    part = MIMEImage(_content(image), _subtype=subtype)
     part.add_header('Content-ID', '<{}>'.format(cid))
     part.add_header('Content-Disposition', 'inline', filename=filename)
     container.attach(part)
 
 
 def _attach_file(container, attachment):
-    filepath = attachment.get('filepath')
-    filename = attachment.get('filename') or os.path.basename(filepath)
+    filename = attachment.get('filename') or os.path.basename(attachment.get('filepath'))
 
     part = MIMEBase('application', 'octet-stream')
-    with open(filepath, 'rb') as fh:
-        part.set_payload(fh.read())
+    part.set_payload(_content(attachment))
     encoders.encode_base64(part)
     part.add_header('Content-Disposition', 'attachment', filename=filename)
     container.attach(part)
@@ -217,12 +246,33 @@ def _tls_context(verify):
     return context
 
 
-def deliver(message, recipients, conn):
-    """Open one SMTP session and send the message. Return True when at least one recipient is accepted."""
+def _safe_reply(reply):
+    """A server reply for a log line, with its URLs cut out, because a reply can quote the mail."""
+    text = reply.decode('utf-8', 'replace') if isinstance(reply, bytes) else str(reply)
+    return re.sub(r'(?i)(https?://|www\.)\S+', '<url>', text)
+
+
+def _split_refused(refused):
+    """(retry, refused, code) from the recipients that the server turned down, where a 5xx is final."""
+    retry = [r for r, (code, _) in refused.items() if not 500 <= code < 600]
+    final = [r for r, (code, _) in refused.items() if 500 <= code < 600]
+    codes = [refused[r][0] for r in retry or final]
+    return retry, final, codes[0] if codes else 0
+
+
+def _log_refused(refused):
+    for rcpt, (code, reason) in refused.items():
+        logger.error('Send mail: recipient refused to=%s code=%s reason=%r', rcpt, code, _safe_reply(reason))
+
+
+def attempt_delivery(message, recipients, conn):
+    """Open one SMTP session and send. Return the Outcome: who got it, who to retry, and who is refused."""
     host = conn['smtp_server']
     port = conn['smtp_port']
     mode = conn['starttls']
     username = conn['smtp_username']
+    taken, turned_down = [], {}
+    code, final = 0, False
 
     try:
         with smtplib.SMTP(host, port, timeout=conn['timeout']) as smtp:
@@ -237,12 +287,12 @@ def deliver(message, recipients, conn):
                     except Exception as e:
                         logger.error('Send mail: STARTTLS failed host=%s:%s mode=%s, send aborted: %s',
                                      host, port, mode, e)
-                        return False
+                        return Outcome(False, [], list(recipients), [], 0)
                     tls_active = True
                 elif mode == 'required':
                     logger.error('Send mail: STARTTLS required but not offered by host=%s:%s, send aborted',
                                  host, port)
-                    return False
+                    return Outcome(False, [], list(recipients), [], 0)
                 else:
                     logger.info('Send mail: no STARTTLS offered by host=%s:%s, sending plaintext', host, port)
 
@@ -251,29 +301,100 @@ def deliver(message, recipients, conn):
                     logger.warning('Send mail: SMTP login as %r without TLS to host=%s:%s', username, host, port)
                 smtp.login(username, conn['smtp_password'])
 
-            refused = smtp.send_message(message, from_addr=conn['sender_email'], to_addrs=recipients)
+            turned_down = smtp.send_message(message, from_addr=conn['sender_email'], to_addrs=recipients) or {}
 
-            for rcpt, (code, reason) in (refused or {}).items():
-                logger.error('Send mail: recipient refused to=%s code=%s reason=%r', rcpt, code, reason)
-            delivered = [r for r in recipients if r not in (refused or {})]
+            _log_refused(turned_down)
+            taken = [r for r in recipients if r not in turned_down]
             logger.info('Send mail: delivered host=%s:%s tls=%s subject=%r to=%s',
-                        host, port, tls_active, message.get('Subject'), ', '.join(delivered))
-            return True
+                        host, port, tls_active, message.get('Subject'), ', '.join(taken))
+
+        return Outcome(True, taken, *_split_refused(turned_down))
 
     except smtplib.SMTPRecipientsRefused as e:
-        for rcpt, (code, reason) in (e.recipients or {}).items():
-            logger.error('Send mail: recipient refused to=%s code=%s reason=%r', rcpt, code, reason)
+        turned_down = e.recipients or {}
+        _log_refused(turned_down)
+        _, final, code = _split_refused(turned_down)
+        return Outcome(False, [], [r for r in recipients if r not in final], final, code)
     except smtplib.SMTPSenderRefused as e:
-        logger.error('Send mail: sender refused code=%s sender=%r: %r', e.smtp_code, e.sender, e.smtp_error)
+        code = e.smtp_code
+        logger.error('Send mail: sender refused code=%s sender=%r: %r', e.smtp_code, e.sender,
+                     _safe_reply(e.smtp_error))
     except smtplib.SMTPResponseException as e:
-        logger.error('Send mail: server refused host=%s:%s code=%s: %r', host, port, e.smtp_code, e.smtp_error)
+        code, final = e.smtp_code, isinstance(e, smtplib.SMTPDataError) and 500 <= e.smtp_code < 600
+        logger.error('Send mail: server refused host=%s:%s code=%s: %r', host, port, e.smtp_code,
+                     _safe_reply(e.smtp_error))
     except socket.timeout:
         logger.error('Send mail: timeout host=%s:%s', host, port)
     except (smtplib.SMTPException, OSError) as e:
-        logger.error('Send mail: SMTP failure host=%s:%s: %s', host, port, e)
+        logger.error('Send mail: SMTP failure host=%s:%s: %s', host, port, _safe_reply(e))
     except Exception:
+        final = True
         logger.exception('Send mail: unexpected failure host=%s:%s', host, port)
-    return False
+
+    if taken:
+        return Outcome(False, taken, *_split_refused(turned_down))
+    left = list(recipients)
+    return Outcome(False, [], [] if final else left, left if final else [], code)
+
+
+def deliver(message, recipients, conn):
+    """Open one SMTP session and send the message. Return True when at least one recipient is accepted."""
+    return attempt_delivery(message, recipients, conn).ok
+
+
+class MailNotSent(Exception):
+    """The mail job ends with no more tries."""
+
+
+def _usable_settings():
+    conn = get_connection_settings()
+    if conn is None or conn['starttls'] is None or not conn['sender_email']:
+        return None
+    return conn
+
+
+def _send_job(ctx):
+    """Send the mail of a mail.send job with the settings of now, or raise RetryLater for who is left."""
+    mail = ctx.payload
+    pending = list(dict.fromkeys(mail.get('pending') or mail['recipients']))
+    tries = mail.get('tries', 0) + 1
+    try:
+        conn = _usable_settings()
+    except Exception as e:
+        db.session.rollback()
+        logger.error('Send mail: could not load settings: %s', e.__class__.__name__)
+        conn = None
+
+    if conn is None:
+        outcome = Outcome(False, [], pending, [], 0)
+        logger.error('Send mail: no usable SMTP settings in this process, subject=%r', mail['subject'])
+    else:
+        message = build_message(
+            subject=mail['subject'], html_body=mail['html_body'], text_body=mail['text_body'],
+            recipients=mail['recipients'], sender_email=conn['sender_email'], sender_display=conn['sender_display'],
+            inline_images=mail['inline_images'], attachments=mail['attachments'])
+        outcome = attempt_delivery(message, pending, conn)
+
+    sent = mail.get('sent', 0) + len(outcome.sent)
+    refused = mail.get('refused', 0) + len(outcome.refused)
+    left = len(outcome.retry)
+    if left:
+        reason = 'try {0}: not sent to {1} of {2} recipients, SMTP code {3}'.format(
+            tries, left, len(mail['recipients']), outcome.code or 'none')
+        if tries <= len(RETRY_WAITS):
+            wait = RETRY_WAITS[tries - 1]
+            logger.warning('Send mail: next try in %s s, subject=%r, %s', wait, mail['subject'], reason)
+            raise runner.RetryLater(wait, dict(mail, pending=outcome.retry, tries=tries, sent=sent,
+                                               refused=refused), reason)
+        logger.error('Send mail: gave up after %s tries, subject=%r to=%s', tries, mail['subject'],
+                     ', '.join(outcome.retry))
+        raise MailNotSent(reason)
+    if not sent:
+        raise MailNotSent('the server refused the mail, SMTP code {0}'.format(outcome.code or 'none'))
+    return {'sent': sent, 'refused': refused}
+
+
+runner.register_job_type(MAIL_JOB, _send_job, private=True)
 
 
 @async_task
@@ -308,19 +429,25 @@ def _dispatch(app, *, subject, html_body, text_body, recipients, inline_images, 
         return False
 
     try:
-        message = build_message(
-            subject=subject,
-            html_body=html_body,
-            text_body=text_body,
-            recipients=recipient_list,
-            sender_email=conn['sender_email'],
-            sender_display=conn['sender_display'],
-            inline_images=inline_images,
-            attachments=attachments,
-        )
+        content = {
+            'subject': str(subject),
+            'html_body': None if html_body is None else str(html_body),
+            'text_body': None if text_body is None else str(text_body),
+            'recipients': recipient_list,
+            'inline_images': [packed for packed in map(_packed_image, inline_images or []) if packed],
+            'attachments': [_packed_attachment(attachment) for attachment in attachments or []],
+        }
+        message = build_message(sender_email=conn['sender_email'], sender_display=conn['sender_display'], **content)
     except Exception as e:
         logger.error('Send mail: message build failed: %s', e)
         return False
+
+    if runner.takes_jobs():
+        try:
+            runner.enqueue_apart(MAIL_JOB, content)
+            return True
+        except Exception as e:
+            logger.error('Send mail: job not stored (%s), sending in a thread', e.__class__.__name__)
 
     try:
         _deliver_async(app, message, recipient_list, conn)
@@ -331,7 +458,7 @@ def _dispatch(app, *, subject, html_body, text_body, recipients, inline_images, 
 
 
 def send_email(*, subject, html_body, text_body=None, recipients, inline_images=None, attachments=None):
-    """Build and dispatch a mail in a worker thread. Return True on hand-off. Never raise."""
+    """Build a mail and hand it to a mail job, or to a thread. Return True on hand-off. Never raise."""
     try:
         app = current_app._get_current_object()
         return _dispatch(app, subject=subject, html_body=html_body, text_body=text_body,

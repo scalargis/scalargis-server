@@ -47,7 +47,7 @@ RUNNER_TABLES_LOCK_KEY = 7286337501
 
 
 def create_runner_tables():
-    """Create the runner tables on a database made before the runner. On PostgreSQL one process at a time does it."""
+    """Create the runner tables and columns that a database lacks. On PostgreSQL one process at a time does it."""
     bind = db.session.get_bind()
     engine = getattr(bind, 'engine', bind)
     with engine.begin() as conn:
@@ -55,6 +55,11 @@ def create_runner_tables():
             conn.execute(text('SELECT pg_advisory_xact_lock(:k)'), {'k': RUNNER_TABLES_LOCK_KEY})
         for table in (Job.__table__, RunnerHeartbeat.__table__):
             table.create(bind=conn, checkfirst=True)
+        if conn.dialect.name == 'postgresql':
+            columns = {column['name'] for column in inspect(conn).get_columns(Job.__tablename__, schema=db_schema)}
+            if 'next_try_at' not in columns:
+                conn.execute(text('ALTER TABLE {schema}.job ADD COLUMN next_try_at timestamp'.format(schema=db_schema)))
+                logging.getLogger(__name__).info('next_try_at column added to %s.job', db_schema)
 
 
 RECORD_HISTORY_LOCK_KEY = 7286337508

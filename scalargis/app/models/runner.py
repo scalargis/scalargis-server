@@ -7,6 +7,7 @@ from .common import PortalTable
 JSON_TYPE = db.JSON().with_variant(JSONB(), 'postgresql')
 
 STATUS_QUEUED = 'queued'
+STATUS_WAITING = 'waiting'
 STATUS_RUNNING = 'running'
 STATUS_DONE = 'done'
 STATUS_FAILED = 'failed'
@@ -34,6 +35,7 @@ class Job(db.Model, PortalTable):
     created_at = db.Column(db.DateTime(), nullable=False, default=utc_now)
     started_at = db.Column(db.DateTime())
     finished_at = db.Column(db.DateTime())
+    next_try_at = db.Column(db.DateTime())
 
 
 class RunnerHeartbeat(db.Model, PortalTable):

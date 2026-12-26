@@ -10,9 +10,11 @@ from .runner import (
     ENTRY_WORKER,
     MODE_EXTERNAL,
     JobContext,
+    RetryLater,
     RoleError,
     configure,
     enqueue,
+    enqueue_apart,
     job_types,
     local_mode,
     periodic_enabled,
@@ -25,6 +27,7 @@ from .runner import (
     runner_mode,
     runner_queue,
     start_in_process,
+    takes_jobs,
     wake,
 )
 from .requests import REQUEST_KEY, capture_request, job_user, plain_result, replay_request

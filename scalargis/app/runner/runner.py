@@ -12,12 +12,12 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 
-from sqlalchemy import text
+from sqlalchemy import and_, or_, text
 
 from app.database import db
 from app.utils import utc_now
 from app.models.runner import (Job, RunnerHeartbeat, FINISHED_STATUSES,
-                               STATUS_DONE, STATUS_FAILED, STATUS_QUEUED, STATUS_RUNNING)
+                               STATUS_DONE, STATUS_FAILED, STATUS_QUEUED, STATUS_RUNNING, STATUS_WAITING)
 
 logger = logging.getLogger(__name__)
 
@@ -30,8 +30,10 @@ RUNNER_KEY_PREFIX = 'runner:'
 PERIODIC_KEY_PREFIX = 'periodic:'
 LOCAL_QUEUE_PREFIX = 'local-'
 TRUE_VALUES = ('1', 'true', 'yes', 'on')
+WAITING_MAX_SECONDS = 86400
 
 _job_types = {}
+_private_types = set()
 _periodics = {}
 _job_event = threading.Event()
 _wake_lock = threading.Lock()
@@ -213,9 +215,32 @@ def job_files_root():
     return os.path.join(settings.APP_TMP_DIR, 'jobs')
 
 
-def register_job_type(name, fn):
-    """Register fn(ctx) as the handler of the job type name. Its return value is the job result."""
+class RetryLater(Exception):
+    """A handler raises it to run its job again after delay seconds, with a new payload."""
+
+    def __init__(self, delay, payload, reason):
+        super(RetryLater, self).__init__(reason)
+        self.delay = delay
+        self.payload = payload
+
+
+def register_job_type(name, fn, private=False):
+    """Register fn(ctx) as the handler of the job type name. A private job loses its payload when it finishes."""
     _job_types[name] = fn
+    if private:
+        _private_types.add(name)
+
+
+def _finished_values(stored, values):
+    """The values of a job that finishes, with an empty payload when its type is private."""
+    if stored.rsplit('/', 1)[-1] in _private_types:
+        return dict(values, payload={})
+    return values
+
+
+def _back_status(next_try_at):
+    """The status of a claimed job that goes back to the queue."""
+    return STATUS_QUEUED if next_try_at is None else STATUS_WAITING
 
 
 def register_periodic(name, fn, interval):
@@ -292,6 +317,25 @@ def enqueue(name, payload=None, created_by=None):
     if not _notify({'job': str(job.id)}):
         _job_event.set()
     return job.id
+
+
+def takes_jobs():
+    """True when a runner takes the jobs of this process: its own runner, or the worker of a web."""
+    return _runner is not None or (runner_mode() == MODE_EXTERNAL and not local_mode())
+
+
+def enqueue_apart(name, payload):
+    """Queue a waiting job in a transaction of its own, which leaves the session of the caller as it is."""
+    if name not in _job_types:
+        raise ValueError('unknown job type: {0}'.format(name))
+    job_id, now = uuid.uuid4(), utc_now()
+    bind = db.session.get_bind()
+    with getattr(bind, 'engine', bind).begin() as conn:
+        conn.execute(Job.__table__.insert().values(id=job_id, type=stored_type(name), payload=payload,
+                                                   status=STATUS_WAITING, attempts=0, created_at=now, next_try_at=now))
+    if not _notify({'job': str(job_id)}):
+        _job_event.set()
+    return job_id
 
 
 def wake(name, payload=None):
@@ -388,14 +432,15 @@ def transition(job_id, from_status, to_status, owner, attempts, values=None):
 
 
 def claim_job(host):
-    """Mark the oldest queued job of a known type as running for host. Returns (id, attempts) or None."""
+    """Mark the next due job of a known type as running for host, jobs with no send time first. (id, attempts) or None."""
     types = [stored_type(name) for name in _job_types]
     if not types:
         return None
     try:
+        due = and_(Job.status == STATUS_WAITING, Job.next_try_at <= utc_now())
         job = (Job.query
-               .filter(Job.status == STATUS_QUEUED, Job.type.in_(types))
-               .order_by(Job.created_at)
+               .filter(or_(Job.status == STATUS_QUEUED, due), Job.type.in_(types))
+               .order_by(Job.next_try_at.isnot(None), Job.created_at)
                .with_for_update(skip_locked=True)
                .limit(1)
                .first())
@@ -403,7 +448,7 @@ def claim_job(host):
             db.session.rollback()
             return None
         job_id, attempts = job.id, job.attempts
-        if not transition(job_id, STATUS_QUEUED, STATUS_RUNNING, job.runner, attempts,
+        if not transition(job_id, job.status, STATUS_RUNNING, job.runner, attempts,
                           {'started_at': utc_now(), 'attempts': attempts + 1, 'runner': host, 'error': None}):
             db.session.rollback()
             return None
@@ -431,6 +476,9 @@ def run_job(job_id, owner=None, attempts=None):
         if fn is None:
             raise LookupError('no handler for job type {0}'.format(job_type))
         result = fn(ctx)
+    except RetryLater as later:
+        db.session.rollback()
+        return _retry(job_id, owner, attempts, later)
     except Exception as job_err:
         db.session.rollback()
         logger.exception('runner: job %s (%s) failed', job_id, job_type)
@@ -438,25 +486,40 @@ def run_job(job_id, owner=None, attempts=None):
     finally:
         _current_job.started = None
     try:
-        moved = _finish(job_id, owner, attempts, status, result, ctx.result_path, error)
+        moved = _finish(job_id, owner, attempts, status, result, ctx.result_path, error, job_type)
     except Exception as save_err:
         db.session.rollback()
         logger.exception('runner: job %s result not saved', job_id)
         status = STATUS_FAILED
         moved = _finish(job_id, owner, attempts, status, None, None,
-                        'result not saved: {0}'.format(save_err)[:2000])
+                        'result not saved: {0}'.format(save_err)[:2000], job_type)
     return status if moved else None
 
 
-def _finish(job_id, owner, attempts, status, result, result_path, error):
-    moved = transition(job_id, STATUS_RUNNING, status, owner, attempts,
-                       {'result': result, 'result_path': result_path, 'error': error, 'finished_at': utc_now()})
+def _retry(job_id, owner, attempts, later):
+    """Make a running job wait for its next try, and give back the attempt of its claim."""
+    values = {'attempts': attempts - 1, 'runner': None, 'started_at': None, 'error': str(later)[:2000],
+              'payload': later.payload, 'next_try_at': utc_now() + timedelta(seconds=later.delay)}
+    for _ in range(2):
+        try:
+            moved = transition(job_id, STATUS_RUNNING, STATUS_WAITING, owner, attempts, values)
+            db.session.commit()
+            return STATUS_WAITING if moved else None
+        except Exception as save_err:
+            db.session.rollback()
+            logger.error('runner: job %s retry not saved: %s', job_id, save_err.__class__.__name__)
+    return None
+
+
+def _finish(job_id, owner, attempts, status, result, result_path, error, job_type):
+    values = {'result': result, 'result_path': result_path, 'error': error, 'finished_at': utc_now()}
+    moved = transition(job_id, STATUS_RUNNING, status, owner, attempts, _finished_values(job_type, values))
     db.session.commit()
     return moved
 
 
 def reap_lost_jobs(wakes=None):
-    """Requeue or fail the running jobs of a stopped runner, and fail the jobs past their run or wait limit."""
+    """Requeue or fail the running jobs of a stopped runner, and fail the jobs past their run, wait, or age limit."""
     now = utc_now()
     stale_before = now - timedelta(seconds=max(6 * _env_int('RUNNER_POLL_SECONDS', 10), 60))
     live = {row.key[len(RUNNER_KEY_PREFIX):] for row in RunnerHeartbeat.query.filter(
@@ -464,15 +527,19 @@ def reap_lost_jobs(wakes=None):
     max_attempts = _env_int('RUNNER_JOB_MAX_ATTEMPTS', 2)
     max_run, max_wait = max_run_seconds(), max_wait_seconds()
     run_before = now - timedelta(seconds=max_run)
-    running = [(job.id, job.runner, job.attempts, job.started_at) for job in
+    running = [(job.id, job.runner, job.attempts, job.started_at, job.type, job.next_try_at) for job in
                Job.query.filter(Job.status == STATUS_RUNNING).with_for_update(skip_locked=True).all()]
-    waiting = [(job.id, job.attempts) for job in
-               Job.query.filter(Job.status == STATUS_QUEUED, Job.created_at < now - timedelta(seconds=max_wait))
-               .with_for_update(skip_locked=True).all()]
+    late = []
+    for status, seconds, error in ((STATUS_QUEUED, max_wait, 'no runner took the job in {0} s'),
+                                   (STATUS_WAITING, WAITING_MAX_SECONDS, 'the job did not finish in {0} s')):
+        rows = (db.session.query(Job.id, Job.attempts, Job.type)
+                .filter(Job.status == status, Job.created_at < now - timedelta(seconds=seconds))
+                .with_for_update(skip_locked=True).all())
+        late += [(job_id, attempts, job_type, status, error.format(seconds)) for job_id, attempts, job_type in rows]
     requeued = 0
-    for job_id, owner, attempts, started_at in running:
+    for job_id, owner, attempts, started_at, job_type, next_try_at in running:
         if owner not in live and attempts < max_attempts:
-            to_status, values = STATUS_QUEUED, {'runner': None, 'started_at': None}
+            to_status, values = _back_status(next_try_at), {'runner': None, 'started_at': None}
         elif owner not in live:
             to_status, values = STATUS_FAILED, {'error': 'the runner stopped during the job', 'finished_at': now}
         elif started_at is not None and started_at < run_before:
@@ -480,13 +547,15 @@ def reap_lost_jobs(wakes=None):
                                                 'finished_at': now}
         else:
             continue
+        if to_status == STATUS_FAILED:
+            values = _finished_values(job_type, values)
         if transition(job_id, STATUS_RUNNING, to_status, owner, attempts, values):
-            requeued += to_status == STATUS_QUEUED
+            requeued += to_status != STATUS_FAILED
             logger.warning('runner: job %s of %s, now %s: %s', job_id, owner, to_status,
                            values.get('error', 'requeued'))
-    for job_id, attempts in waiting:
-        error = 'no runner took the job in {0} s'.format(max_wait)
-        if transition(job_id, STATUS_QUEUED, STATUS_FAILED, None, attempts, {'error': error, 'finished_at': now}):
+    for job_id, attempts, job_type, status, error in late:
+        values = _finished_values(job_type, {'error': error, 'finished_at': now})
+        if transition(job_id, status, STATUS_FAILED, None, attempts, values):
             logger.warning('runner: job %s, now %s: %s', job_id, STATUS_FAILED, error)
     db.session.commit()
     if requeued and not _notify({'job': 'requeued'}):
@@ -682,7 +751,8 @@ class Runner(object):
     def _put_back(self, job_id, attempts):
         """Queue a claimed job again, with its attempt count before the claim."""
         with self.app.app_context():
-            if transition(job_id, STATUS_RUNNING, STATUS_QUEUED, self.host, attempts,
+            next_try_at = db.session.query(Job.next_try_at).filter(Job.id == job_id).scalar()
+            if transition(job_id, STATUS_RUNNING, _back_status(next_try_at), self.host, attempts,
                           {'attempts': attempts - 1, 'runner': None, 'started_at': None}):
                 db.session.commit()
                 logger.info('runner: job %s queued again, the runner stopped', job_id)
